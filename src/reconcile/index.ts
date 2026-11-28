@@ -67,8 +67,12 @@ export { USAGE_SCHEMAS } from "./pr-cost-reporting/native.js";
 export {
   dueLimitNotices,
   inUploadWindow,
+  readReportingConsentSnapshot,
   readReportingState,
+  setReportingConsent,
   setReportingEnabled,
+  type ReportingConsent,
+  type ReportingConsentSnapshot,
   takeLimitNotices,
   takeReportingNotice,
   type LimitNotices,
