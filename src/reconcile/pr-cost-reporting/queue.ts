@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, open, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -554,12 +554,15 @@ function readSnapshotVersion(agentDir: string): number {
   return version;
 }
 
-async function acquireReportingQueueLock(agentDir: string): Promise<{
+async function acquireReportingQueueLock(
+  agentDir: string,
+  create = true,
+): Promise<{
   check: () => void;
   release: () => Promise<void>;
 }> {
   const directory = reportingDirectory(agentDir);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
   let compromised: Error | undefined;
   const release = await lock(directory, {
     retries: { retries: 20, minTimeout: 10, maxTimeout: 50 },
@@ -583,7 +586,10 @@ async function acquireReportingQueueLock(agentDir: string): Promise<{
 export async function readReportingConsentSnapshot(
   agentDir: string,
 ): Promise<ReportingConsentSnapshot> {
-  const { check, release } = await acquireReportingQueueLock(agentDir);
+  if (!existsSync(reportingStatePath(agentDir))) {
+    return { choice: "follow-telemetry", legacyVersion: readSnapshotVersion(agentDir) };
+  }
+  const { check, release } = await acquireReportingQueueLock(agentDir, false);
   try {
     check();
     const { state } = await loadReportingState(agentDir, false);

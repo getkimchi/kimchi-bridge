@@ -2024,6 +2024,7 @@ describe("consent snapshots and versioned writes", () => {
       legacyVersion: 0,
     });
     expect(existsSync(join(directory, "pr-cost-reporting", "state.json"))).toBe(false);
+    expect(existsSync(join(directory, "pr-cost-reporting"))).toBe(false);
   });
 
   it("reads consent even when the ledger is corrupt", async () => {
