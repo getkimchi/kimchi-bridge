@@ -501,7 +501,7 @@ test("duplicate issue keys do not consume the twenty-key cap", () => {
     expect(conformanceKeys(input, source)).toEqual(twentyFiveKeys.slice(0, 20));
 });
 
-test("wire-excluded K11 and K21 shapes consume cap slots without being emitted", () => {
+test("wire-excluded underscore and over-32-character keys consume cap slots without being emitted", () => {
   for (const source of ["branch", "title", "work"] as const) {
     const excluded =
       source === "branch"
@@ -515,7 +515,7 @@ test("wire-excluded K11 and K21 shapes consume cap slots without being emitted",
   }
 });
 
-test("K19 valid sixteen-digit issue keys persist in work and pull-request events", () => {
+test("sixteen-digit issue keys persist in work and pull-request events", () => {
   const input = `ABC-${"9".repeat(16)}`;
   for (const surface of ["work", "pull-request"] as const) {
     const body = persistedIssueKeyCase(input, surface);
@@ -526,11 +526,11 @@ test("K19 valid sixteen-digit issue keys persist in work and pull-request events
   }
 });
 
-test("K11 and K21 wire exceptions retain work and pull-request events without keys", () => {
+test("wire-excluded underscore and 255-character keys keep their work and pull-request events without keys", () => {
   const prefix255 = P(255);
   for (const [id, input, workTitle] of [
-    ["K11", "my_proj2-10", "MY_PROJ2-10"],
-    ["K21", `${prefix255}-1`, `${prefix255}-1`],
+    ["underscore project", "my_proj2-10", "MY_PROJ2-10"],
+    ["255-character project", `${prefix255}-1`, `${prefix255}-1`],
   ]) {
     for (const surface of ["work", "pull-request"] as const) {
       const body = persistedIssueKeyCase(input, surface, workTitle);
@@ -544,51 +544,76 @@ test("K11 and K21 wire exceptions retain work and pull-request events without ke
   }
 });
 
-test("issue-key conformance accepts K01, K07-K10, K15-K16, K19 and K23-K29", () => {
+test("issue keys are found in branches, titles and work titles", () => {
   const number16 = "9".repeat(16),
     cases: [string, string, IssueKeyParserSource, string[]][] = [
-      ["K01", "feat/eng-123-x", "branch", ["ENG-123"]],
-      ["K07", "feature/ENG-123-add-jira", "branch", ["ENG-123"]],
-      ["K08", "release/ABC-12/DEF-3", "branch", ["ABC-12", "DEF-3"]],
-      ["K09", "ENG-123: fix login", "title", ["ENG-123"]],
-      ["K10", "ENG-123: fix login", "work", ["ENG-123"]],
-      ["K15", "AB-CD-1", "branch", ["CD-1"]],
-      ["K16", "ABC-1-ABC-2", "branch", ["ABC-1", "ABC-2"]],
-      ["K19", `ABC-${number16}`, "branch", [`ABC-${number16}`]],
-      ["K23", "éeng-12é", "branch", ["ENG-12"]],
-      ["K24", "feature/abc-123/ABC-123/abc-123", "branch", ["ABC-123"]],
-      ["K25", twentyFiveKeys.join(" "), "branch", twentyFiveKeys.slice(0, 20)],
-      ["K26", twentyFiveKeys.join(" "), "title", twentyFiveKeys.slice(0, 20)],
-      ["K27", twentyFiveKeys.join(" "), "work", twentyFiveKeys.slice(0, 20)],
-      ["K28", "WID-1 then WID-1, WID-2 and WID-3", "title", ["WID-1", "WID-2", "WID-3"]],
-      ["K29", "WID-2 WID-1 WID-2 WID-1", "work", ["WID-2", "WID-1"]],
+      ["lowercase branch key is uppercased", "feat/eng-123-x", "branch", ["ENG-123"]],
+      ["uppercase key before a slug", "feature/ENG-123-add-jira", "branch", ["ENG-123"]],
+      ["keys across path segments", "release/ABC-12/DEF-3", "branch", ["ABC-12", "DEF-3"]],
+      ["uppercase title key", "ENG-123: fix login", "title", ["ENG-123"]],
+      ["uppercase work-title key", "ENG-123: fix login", "work", ["ENG-123"]],
+      ["key after a nonnumeric word", "AB-CD-1", "branch", ["CD-1"]],
+      ["adjacent keys", "ABC-1-ABC-2", "branch", ["ABC-1", "ABC-2"]],
+      ["sixteen-digit issue number", `ABC-${number16}`, "branch", [`ABC-${number16}`]],
+      ["non-ASCII separators", "éeng-12é", "branch", ["ENG-12"]],
+      [
+        "lowercase and uppercase duplicates",
+        "feature/abc-123/ABC-123/abc-123",
+        "branch",
+        ["ABC-123"],
+      ],
+      [
+        "twenty-key cap in a branch",
+        twentyFiveKeys.join(" "),
+        "branch",
+        twentyFiveKeys.slice(0, 20),
+      ],
+      ["twenty-key cap in a title", twentyFiveKeys.join(" "), "title", twentyFiveKeys.slice(0, 20)],
+      [
+        "twenty-key cap in a work title",
+        twentyFiveKeys.join(" "),
+        "work",
+        twentyFiveKeys.slice(0, 20),
+      ],
+      [
+        "title duplicates keep first appearance",
+        "WID-1 then WID-1, WID-2 and WID-3",
+        "title",
+        ["WID-1", "WID-2", "WID-3"],
+      ],
+      [
+        "work-title duplicates keep first appearance",
+        "WID-2 WID-1 WID-2 WID-1",
+        "work",
+        ["WID-2", "WID-1"],
+      ],
     ];
   for (const [id, input, source, expected] of cases)
     expect([id, conformanceKeys(input, source)]).toEqual([id, expected]);
 });
 
-test("issue-key conformance rejects K02-K06, K11-K14, K17-K18, K20-K22 and K30-K33", () => {
-  // K11 and K21 are matrix exceptions: the existing wire validator forbids underscores and
-  // prefixes longer than 32 characters, so emitting those keys would reject their whole events.
+test("invalid or mixed-case issue keys are rejected in branches, titles and work titles", () => {
+  // Underscore and over-32-character projects are valid keys but are not emitted: the wire
+  // validator forbids them, so emitting one would reject the whole event.
   const cases: [string, string, IssueKeyParserSource][] = [
-    ["K02", "eng-123", "title"],
-    ["K03", "eng-123", "work"],
-    ["K04", "feat/a-123-x", "branch"],
-    ["K05", "ENG-123abc", "branch"],
-    ["K06", "ENG-123abc", "title"],
-    ["K11", "my_proj2-10", "branch"],
-    ["K12", "xENG-123", "branch"],
-    ["K13", "_ENG-123", "branch"],
-    ["K14", "ENG-123_fix", "branch"],
-    ["K17", "ABC-0", "branch"],
-    ["K18", "ABC-012", "branch"],
-    ["K20", `ABC-${"9".repeat(17)}`, "branch"],
-    ["K21", `${P(255)}-1`, "branch"],
-    ["K22", `${P(256)}-1`, "branch"],
-    ["K30", "main", "branch"],
-    ["K31", "Eng-123", "branch"],
-    ["K32", "ABc-123", "branch"],
-    ["K33", "eNG-123", "branch"],
+    ["lowercase title key", "eng-123", "title"],
+    ["lowercase work-title key", "eng-123", "work"],
+    ["one-character project", "feat/a-123-x", "branch"],
+    ["branch key followed by a letter", "ENG-123abc", "branch"],
+    ["title key followed by a letter", "ENG-123abc", "title"],
+    ["underscore project (wire-excluded)", "my_proj2-10", "branch"],
+    ["key starting after a letter", "xENG-123", "branch"],
+    ["key after an underscore", "_ENG-123", "branch"],
+    ["key followed by an underscore", "ENG-123_fix", "branch"],
+    ["zero issue number", "ABC-0", "branch"],
+    ["leading-zero issue number", "ABC-012", "branch"],
+    ["seventeen-digit issue number", `ABC-${"9".repeat(17)}`, "branch"],
+    ["255-character project (wire-excluded)", `${P(255)}-1`, "branch"],
+    ["256-character project", `${P(256)}-1`, "branch"],
+    ["no issue number", "main", "branch"],
+    ["capitalized project", "Eng-123", "branch"],
+    ["trailing uppercase letter", "ABc-123", "branch"],
+    ["uppercase inside lowercase project", "eNG-123", "branch"],
   ];
   for (const [id, input, source] of cases)
     expect([id, conformanceKeys(input, source)]).toEqual([id, []]);
