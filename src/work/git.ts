@@ -19,6 +19,7 @@ import {
   stringifyJson,
   zeroTime,
   type IssueKey,
+  type IssueKeyParserSource,
   type JsonObject,
   type PullRequest,
   type Repository,
@@ -498,7 +499,7 @@ export function providerId(v: unknown): string {
 }
 // The parser grammar accepts up to 255 project characters, although the event wire limit is lower.
 const MAX_PARSED_ISSUE_PREFIX_LENGTH = 255;
-export function issueKeys(text: string, source: string): IssueKey[] {
+export function issueKeys(text: string, source: IssueKeyParserSource): IssueKey[] {
   const word = (c: string) =>
     c === "_" || (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (c >= "0" && c <= "9");
   const digit = (c: string) => c >= "0" && c <= "9";

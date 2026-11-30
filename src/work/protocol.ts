@@ -37,6 +37,7 @@ interface CacheWrite {
   ttlSeconds: number;
   tokens: string;
 }
+export type IssueKeyParserSource = "branch" | "title" | "work";
 export const MAX_ISSUE_KEYS = 20; // Parser cap and event wire limit.
 export const MIN_ISSUE_PREFIX_LENGTH = 2; // Minimum accepted by the backend grammar.
 export const MAX_ISSUE_PREFIX_LENGTH = 32; // Maximum accepted by the existing event wire format.

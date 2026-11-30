@@ -22,7 +22,7 @@ import {
 } from "../src/work/git.ts";
 import { noteSideCall, recordTag, sideCalls } from "../src/request-tags.ts";
 import { Store } from "../src/work/ledger.ts";
-import { parseJson, stableId, str } from "../src/work/protocol.ts";
+import { parseJson, stableId, str, type IssueKeyParserSource } from "../src/work/protocol.ts";
 import {
   claudeUsage,
   openAiUsage,
@@ -414,14 +414,14 @@ test("malformed branch issue keys remain ignored", () => {
 });
 
 test("non-branch issue key extraction remains uppercase-only", () => {
-  for (const source of ["title", "work"]) {
+  for (const source of ["title", "work"] as const) {
     expect(issueKeys("feature/lin-123", source)).toEqual([]);
     expect(issueKeys("feature/LiNeAr-456", source)).toEqual([]);
     expect(issueKeys("feature/LIN-123", source)).toEqual([{ key: "LIN-123", source }]);
   }
 });
 
-function conformanceKeys(input: string, source: string): string[] {
+function conformanceKeys(input: string, source: IssueKeyParserSource): string[] {
   if (source === "work") {
     const { root, store, r } = fixture();
     r.record({
@@ -495,8 +495,14 @@ function persistedIssueKeyCase(
 
 const twentyFiveKeys = Array.from({ length: 25 }, (_, i) => `ABC-${i + 1}`);
 
+test("duplicate issue keys do not consume the twenty-key cap", () => {
+  const input = `ABC-1 ABC-1 ABC-1 ${twentyFiveKeys.join(" ")}`;
+  for (const source of ["branch", "title", "work"] as const)
+    expect(conformanceKeys(input, source)).toEqual(twentyFiveKeys.slice(0, 20));
+});
+
 test("wire-excluded K11 and K21 shapes consume cap slots without being emitted", () => {
-  for (const source of ["branch", "title", "work"]) {
+  for (const source of ["branch", "title", "work"] as const) {
     const excluded =
       source === "branch"
         ? ["my_proj2-10", `${P(33).toLowerCase()}-1`]
@@ -540,7 +546,7 @@ test("K11 and K21 wire exceptions retain work and pull-request events without ke
 
 test("issue-key conformance accepts K01, K07-K10, K15-K16, K19 and K23-K29", () => {
   const number16 = "9".repeat(16),
-    cases: [string, string, string, string[]][] = [
+    cases: [string, string, IssueKeyParserSource, string[]][] = [
       ["K01", "feat/eng-123-x", "branch", ["ENG-123"]],
       ["K07", "feature/ENG-123-add-jira", "branch", ["ENG-123"]],
       ["K08", "release/ABC-12/DEF-3", "branch", ["ABC-12", "DEF-3"]],
@@ -564,7 +570,7 @@ test("issue-key conformance accepts K01, K07-K10, K15-K16, K19 and K23-K29", () 
 test("issue-key conformance rejects K02-K06, K11-K14, K17-K18, K20-K22 and K30-K33", () => {
   // K11 and K21 are matrix exceptions: the existing wire validator forbids underscores and
   // prefixes longer than 32 characters, so emitting those keys would reject their whole events.
-  const cases = [
+  const cases: [string, string, IssueKeyParserSource][] = [
     ["K02", "eng-123", "title"],
     ["K03", "eng-123", "work"],
     ["K04", "feat/a-123-x", "branch"],
