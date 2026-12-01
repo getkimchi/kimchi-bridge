@@ -701,6 +701,82 @@ describe("native provider credentials", () => {
         );
     },
   );
+  it("renews an expiring glab OAuth login before reading its keyring token", async () => {
+    seed();
+    useProvider("gitlab");
+    const path = gitlabConfig(
+      `hosts:\n  gitlab.com:\n    use_keyring: "true"\n    is_oauth2: "true"\n    oauth2_expiry_date: "${new Date(Date.now() - 60_000).toISOString()}"\n`,
+    );
+    let renewed = false;
+    cli.auth.mockImplementation(async (_command, args, options) => {
+      if (args[1] === "path") return path;
+      if (args[0] === "auth") {
+        expect(args).toEqual(["auth", "status", "--hostname", "gitlab.com"]);
+        // Renewal needs the user's own login, not the isolated keyring config.
+        expect(options.env?.GLAB_CONFIG_DIR).toBeUndefined();
+        expect(options.env?.GIT_DIR).toBe(join(String(options.cwd), ".git"));
+        for (const name of authEnv) expect(options.env?.[name]).toBeUndefined();
+        renewed = true;
+        return undefined;
+      }
+      return renewed ? "renewed-token" : "expired-token";
+    });
+    await lookup();
+    expect(cli.auth.mock.calls.map(([, args]) => args.slice(0, 2).join(" "))).toEqual([
+      "config path",
+      "auth status",
+      "config get",
+    ]);
+    expect(http).toHaveBeenCalled();
+    for (const [, options] of http.mock.calls)
+      expect(new Headers(options.headers).get("authorization")).toBe("Bearer renewed-token");
+  });
+  const inAnHour = new Date(Date.now() + 60 * 60_000).toISOString();
+  const aMinuteAgo = new Date(Date.now() - 60_000).toISOString();
+  it.each([
+    ["leaves an unexpired OAuth login alone", inAnHour, false, "writes", "stored-token"],
+    ["reads a renewed plaintext OAuth token", aMinuteAgo, true, "writes", "renewed-token"],
+    [
+      "renews a login whose expiry an older glab wrote as RFC822",
+      "20 Nov 26 17:19 EET",
+      true,
+      "writes",
+      "renewed-token",
+    ],
+    ["keeps the stored login when renewal fails", aMinuteAgo, true, "fails", "stored-token"],
+    [
+      "keeps the stored login when glab leaves a half-written config",
+      aMinuteAgo,
+      true,
+      "truncates",
+      "stored-token",
+    ],
+  ])("%s", async (_case, expiry, renews, renewal, expected) => {
+    seed();
+    useProvider("gitlab");
+    const login = (token: string, date: string) =>
+      `hosts:\n  gitlab.com:\n    token: ${token}\n    use_keyring: "false"\n    is_oauth2: "true"\n    oauth2_expiry_date: "${date}"\n`;
+    const path = gitlabConfig(login("stored-token", expiry));
+    cli.auth.mockImplementation(async (_command, args) => {
+      if (args[1] === "path") return path;
+      if (args[0] === "auth") {
+        if (renewal === "fails")
+          throw Object.assign(new Error("refresh token revoked"), { code: 1 });
+        fs.writeFileSync(
+          path,
+          renewal === "truncates"
+            ? "hosts:\n  gitlab.com:\n"
+            : login("renewed-token", new Date(Date.now() + 2 * 60 * 60_000).toISOString()),
+        );
+      }
+      return undefined;
+    });
+    await lookup();
+    expect(cli.auth.mock.calls.some(([, args]) => args[0] === "auth")).toBe(renews);
+    expect(http).toHaveBeenCalled();
+    for (const [, options] of http.mock.calls)
+      expect(new Headers(options.headers).get("authorization")).toBe(`Bearer ${expected}`);
+  });
   it("cleans up the isolated glab keyring config when lookup is cancelled", async () => {
     seed();
     useProvider("gitlab");
