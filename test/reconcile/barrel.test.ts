@@ -124,6 +124,7 @@ const required: Record<string, unknown> = {
   captureWorkAccount: reconcile.captureWorkAccount,
   captureWorkScope: reconcile.captureWorkScope,
   isWorkAccount: reconcile.isWorkAccount,
+  isWorkScope: reconcile.isWorkScope,
   readWorkScope: reconcile.readWorkScope,
   sameWorkAccount: reconcile.sameWorkAccount,
   sameWorkScope: reconcile.sameWorkScope,

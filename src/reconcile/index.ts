@@ -126,6 +126,7 @@ export {
   captureWorkAccount,
   captureWorkScope,
   isWorkAccount,
+  isWorkScope,
   readWorkScope,
   sameWorkAccount,
   sameWorkScope,
