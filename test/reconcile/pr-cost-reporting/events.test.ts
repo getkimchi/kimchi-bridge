@@ -540,6 +540,107 @@ it("makes units and reads claims only for touched requests while shared facts ag
   expect(build([...records, ...other], both).units).toHaveLength(2);
 });
 
+const keyedPullRequest = (branchIssueKeys: string[]) => ({
+  key: "parent-pr",
+  account,
+  workIds: [workId],
+  pullRequest: {
+    id: "PR1",
+    repositoryId: "42",
+    provider: "github",
+    host: "github.com",
+    repository: "parent/repo",
+    number: 1,
+    url: "https://github.com/parent/repo/pull/1",
+    state: "open",
+    title: "Provider title",
+    author: "provider-user",
+    branchIssueKeys,
+    mergeCommitSha: null,
+    mergedAt: null,
+    closedAt: null,
+    checkedAt: "2026-10-24T08:00:03Z",
+  },
+});
+
+it.each([
+  [
+    "underscore branch prefix",
+    "LLM-42",
+    "MY_PROJ2-10",
+    ["LLM-42"],
+    [{ key: "LLM-42", source: "work" }],
+  ],
+  [
+    "branch prefix longer than 32 characters",
+    "LLM-42",
+    `${"A".repeat(255)}-1`,
+    ["LLM-42"],
+    [{ key: "LLM-42", source: "work" }],
+  ],
+  ["underscore work prefix", "MY_PROJ2-10", "ENG-5", [], [{ key: "ENG-5", source: "branch" }]],
+  [
+    "work prefix longer than 32 characters",
+    `${"A".repeat(255)}-1`,
+    "ENG-5",
+    [],
+    [{ key: "ENG-5", source: "branch" }],
+  ],
+])(
+  "keeps work and PR facts when the events wire rejects %s",
+  (_name, workKey, branchKey, workKeys, prKeys) => {
+    const input = {
+      ...report,
+      requests: [
+        { ...report.requests[0], allocation: "pull-request", pullRequestIds: ["parent-pr"] },
+      ],
+      pullRequests: [keyedPullRequest([branchKey])],
+    };
+    const rows = records.map((row) =>
+      (row as { type?: string }).type === "request" ? { ...row, issue: { key: workKey } } : row,
+    );
+    const facts = build(rows, input).accounts[0].facts;
+    const work = facts.find((fact) => fact.work?.reason === "observed_request");
+    const pullRequest = facts.find((fact) => fact.pullRequest);
+
+    expect(work).toBeDefined();
+    expect(work?.work?.issueKeys?.map(({ key }) => key)).toEqual(workKeys);
+    expect(pullRequest).toBeDefined();
+    expect(pullRequest?.pullRequest?.issueKeys).toEqual(prKeys);
+  },
+);
+
+it("keeps the first 20 work and branch keys before sorting them", () => {
+  const branchIssueKeys = Array.from({ length: 20 }, (_, index) => `ABC-${20 - index}`);
+  const input = {
+    ...report,
+    requests: [
+      { ...report.requests[0], allocation: "pull-request", pullRequestIds: ["parent-pr"] },
+    ],
+    pullRequests: [keyedPullRequest(branchIssueKeys)],
+  };
+  const otherId = "44444444-4444-4444-8444-444444444444";
+  const first = records.map((row) =>
+    (row as { type?: string }).type === "request" ? { ...row, issue: undefined } : row,
+  );
+  const second = records.map((row) => ({
+    ...row,
+    requestId: otherId,
+    issue: (row as { type?: string }).type === "request" ? { key: "LLM-42" } : undefined,
+  }));
+  const both = {
+    ...input,
+    requests: [...input.requests, { ...input.requests[0], requestId: otherId }],
+  };
+  const keys = build([...first, ...second], both).accounts[0].facts.find((fact) => fact.pullRequest)
+    ?.pullRequest?.issueKeys;
+
+  expect(keys).toHaveLength(20);
+  expect(keys?.[0]).toEqual({ key: "LLM-42", source: "work" });
+  expect(keys?.map(({ key }) => key)).toContain("ABC-20");
+  expect(keys?.map(({ key }) => key)).not.toContain("ABC-1");
+});
+
 it("sends a PR on a host with a port and drops one the service would reject without holding back its request", () => {
   const pullRequest = {
     id: "PR1",

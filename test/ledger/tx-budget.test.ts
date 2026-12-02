@@ -1081,9 +1081,8 @@ it("an oversized publication head publishes reduced, so the work stays readable 
   const keptIds = new Set(head?.pullRequests.map((link) => link.id));
   for (const link of full) keptIds.delete(link.id);
   expect(keptIds.size).toBe(0);
-  // The stored body parses exactly as an older release's reader parses it — the `truncated`
-  // marker is an additive field the legacy v2 reader ignores: every legacy field survives
-  // the round trip untouched.
+  // Pre-reduction readers cannot mistake the retained subset for a complete connectivity
+  // index. Current readers recover the retained array through readStoredWorkHead.
   const store = openStore(dir);
   try {
     const raw = store.db
@@ -1095,15 +1094,20 @@ it("an oversized publication head publishes reduced, so the work stays readable 
       updatedAt: string;
       logs: Record<string, { rows: number }>;
       latest: Record<string, unknown>;
-      pullRequests: Record<string, unknown>[];
+      pullRequests: Record<string, unknown>[] | null;
+      reducedPullRequests?: Record<string, unknown>[];
       truncated?: boolean;
     };
     expect(parsed.version).toBe(2);
     expect(parsed.workId).toBe(WORK);
     expect(typeof parsed.updatedAt).toBe("string");
     expect(parsed.logs.commits.rows).toBe(commits);
-    expect(parsed.pullRequests).toHaveLength(head?.pullRequests.length ?? 0);
+    expect(parsed.pullRequests).toBeNull();
+    expect(parsed.reducedPullRequests).toHaveLength(head?.pullRequests.length ?? 0);
     expect(parsed.truncated).toBe(true);
+    // The pre-upgrade reporter called pullRequests.flatMap directly. It must reject this
+    // reduced body instead of splitting works whose shared link was omitted.
+    expect(() => parsed.pullRequests!.flatMap((link) => [link])).toThrow();
     expect(Buffer.byteLength(raw.body)).toBeLessThanOrEqual(32 * 1024 * 1024);
   } finally {
     store.close();

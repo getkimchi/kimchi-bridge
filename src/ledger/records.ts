@@ -23,6 +23,7 @@ import {
   commitPullRequests,
   type LogName,
   observeLatest,
+  readStoredWorkHead,
   ROW_KEYS,
   type Row,
   summaryLatest,
@@ -1176,8 +1177,9 @@ const FOLD_TX_MAX_BYTES = 2 * 1024 * 1024;
  *  (the publication transaction only writes), and a merged body above HEAD_PUBLISH_MAX_BYTES
  *  is REDUCED rather than deferred — the newest links up to the bound with an explicit
  *  `truncated` marker, so the work keeps a readable head instead of a permanent headless
- *  state (data safety outranks the transaction ceiling). The `truncated` field is additive:
- *  an older release parsing the body simply ignores it. */
+ *  state (data safety outranks the transaction ceiling). Reduced persisted bodies retain
+ *  links in `reducedPullRequests` and make the legacy `pullRequests` field null, so a
+ *  pre-reduction reader rejects the partial projection instead of reporting from it. */
 function headForPublication(head: WorkHead): { head: WorkHead; body: string } {
   const whole = JSON.stringify(head);
   if (Buffer.byteLength(whole) <= HEAD_PUBLISH_MAX_BYTES) return { head, body: whole };
@@ -1196,21 +1198,29 @@ function headForPublication(head: WorkHead): { head: WorkHead; body: string } {
         (Number.isFinite(b.at) ? b.at : 0) - (Number.isFinite(a.at) ? a.at : 0) ||
         a.index - b.index,
     );
-  const base = JSON.stringify({ ...head, truncated: true, pullRequests: [] });
+  const base = JSON.stringify({
+    ...head,
+    truncated: true,
+    pullRequests: null,
+    reducedPullRequests: [],
+  });
   // The base carries every other field; the budget is what remains for the links themselves
   // (the separators and the marker's few bytes stay inside the slack).
   const budget = REDUCED_PUBLICATION_MAX_BYTES - Buffer.byteLength(base) - 64;
   const taken: number[] = [];
   let bytes = 0;
   for (const item of ranked) {
-    if (bytes + item.bytes > budget) continue;
+    if (bytes + 2 * (item.bytes + 1) > budget) continue;
     taken.push(item.index);
-    bytes += item.bytes + 1;
+    // Both the legacy rejection field's replacement and the retained array carry these links.
+    bytes += 2 * (item.bytes + 1);
   }
   for (;;) {
     const kept = [...taken].sort((a, b) => a - b).map((index) => head.pullRequests[index]);
     const reduced: WorkHead = { ...head, truncated: true, pullRequests: kept };
-    const body = JSON.stringify(reduced);
+    // Old consumers cannot treat a retained subset as the complete PR connectivity index.
+    // Current readers restore reducedPullRequests through readStoredWorkHead.
+    const body = JSON.stringify({ ...reduced, pullRequests: null, reducedPullRequests: kept });
     // The accounting above is exact up to the slack, so this normally publishes on the first
     // pass; a body still over the bound drops the oldest taken link and reserializes, and a
     // base that is itself over the bound (structurally impossible — logs and latest are
@@ -2240,10 +2250,10 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
     deleteProjectionRows: (workId, limit) => deleteRowsPage.run(workId, limit).changes,
     getHead: (workId) => {
       const found = getHead.get(workId);
-      return found ? (JSON.parse(found.body) as WorkHead) : undefined;
+      return found ? readStoredWorkHead(found.body) : undefined;
     },
     putHead: (head, body) => putHead.run(head.workId, body ?? JSON.stringify(head), Date.now()),
-    allHeads: () => allHeads.all().map((row) => JSON.parse(row.body) as WorkHead),
+    allHeads: () => allHeads.all().map((row) => readStoredWorkHead(row.body)),
     readRecords: (opts, checkBudget) => {
       checkBudget?.();
       // An index narrows the read; any other option filters its rows.
