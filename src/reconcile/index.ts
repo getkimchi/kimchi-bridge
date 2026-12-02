@@ -64,13 +64,18 @@ export {
 export { reconcileReporting, deliverEvents, deliverSnapshots } from "./pr-cost-reporting/worker.js";
 export { buildEvents } from "./pr-cost-reporting/events.js";
 export { USAGE_SCHEMAS } from "./pr-cost-reporting/native.js";
+export { machineFingerprint } from "./pr-cost-reporting/machine.js";
 export {
+  acknowledgeFrozenSnapshot,
   dueLimitNotices,
+  freezeSnapshots,
   inUploadWindow,
   pendingFrozenSnapshots,
   readPendingBody,
   readReportingConsentSnapshot,
   reportingDirectory,
+  reportingProducer,
+  reportingStatePath,
   readReportingState,
   setReportingConsent,
   setReportingEnabled,
