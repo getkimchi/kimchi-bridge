@@ -67,7 +67,10 @@ export { USAGE_SCHEMAS } from "./pr-cost-reporting/native.js";
 export {
   dueLimitNotices,
   inUploadWindow,
+  pendingFrozenSnapshots,
+  readPendingBody,
   readReportingConsentSnapshot,
+  reportingDirectory,
   readReportingState,
   setReportingConsent,
   setReportingEnabled,
@@ -84,9 +87,16 @@ export { queueSnapshots } from "./pr-cost-reporting/queue.js";
 export {
   calculatePullRequestCosts,
   calculatePullRequestCostsAsync,
+  totalRequestCosts,
+  type CostTotal,
+  type RequestCostAllocation,
 } from "./work-attribution/costs.js";
-export type { ReportingRepository } from "./pr-cost-reporting/snapshot.js";
-export { accountKey, buildSnapshots } from "./pr-cost-reporting/snapshot.js";
+export type {
+  ReportingRepository,
+  RepositorySnapshot,
+  WireSnapshot,
+} from "./pr-cost-reporting/snapshot.js";
+export { accountKey, buildSnapshots, validateSnapshot } from "./pr-cost-reporting/snapshot.js";
 export {
   captureBillingSource,
   requestTagSelector,
