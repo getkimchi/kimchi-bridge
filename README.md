@@ -95,7 +95,12 @@ For Codex, `kimchi bridge setup` (or `kimchi-bridge gateway enable`) is the only
 - **State.** Setup and the sidecar keep their state under `~/.local/state/kimchi-bridge`, and a gateway state file larger than 1 MiB is rejected rather than read partially.
 - **Login lifecycle.** `~/.codex/auth.json` belongs to Codex; logging in and refreshing tokens is its business.
 
-Run setup again and start a new Codex session after feed changes. Revert anytime:
+Run setup again and start a new Codex session after feed changes. `gateway enable` also rewrites its
+managed LaunchAgent/systemd unit, so an upgrade replaces an older gateway invocation without manual
+plist edits. Shared-Kimchi runtime children always run in Bun mode, never as agent harnesses, and carry
+`KIMCHI_MEMORY=off` as additional containment. A standalone bridge binary runs without the Bun switch.
+
+Revert anytime:
 
 ```sh
 kimchi-bridge gateway disable

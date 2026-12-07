@@ -17,18 +17,50 @@ import type * as BunFFI from "bun:ffi";
 import type { Pointer } from "bun:ffi";
 import { Database } from "bun:sqlite";
 
+/** The complete command and environment for re-invoking the bridge. */
+export interface CliEntry {
+  argv: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+export interface CliEntryOptions {
+  entry?: string;
+  execPath?: string;
+  env?: NodeJS.ProcessEnv;
+  fileExists?: (path: string) => boolean;
+}
+
 /**
- * The command that re-invokes this CLI. The release shim runs
- * `runtime current.mjs ...`, and bun runs an entry script, so argv[1] is a
- * script path; a compiled binary re-invokes itself with only arguments.
+ * Re-invoke this CLI without ever treating a shared Kimchi runtime as an
+ * agent harness. The release stub sets BUN_BE_BUN before running the script,
+ * but cli.ts removes it so git/gh/glab do not inherit it; children must put it
+ * back. A compiled bridge takes no runtime switch: its binary is not Bun.
  */
-export function cliEntry(): string[] {
-  const entry = process.argv[1];
+export function cliEntry(options: CliEntryOptions = {}): CliEntry {
+  const entry = options.entry ?? process.argv[1];
+  const execPath = options.execPath ?? process.execPath;
+  const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), KIMCHI_MEMORY: "off" };
   const isScript =
     entry &&
     (entry.endsWith(".mjs") || entry.endsWith(".ts") || entry.endsWith(".js")) &&
-    existsSync(entry);
-  return isScript ? [process.execPath, entry] : [process.execPath];
+    (options.fileExists ?? existsSync)(entry);
+  if (!isScript) {
+    delete env.BUN_BE_BUN;
+    return { argv: ["/usr/bin/env", "KIMCHI_MEMORY=off", execPath], env };
+  }
+  env.BUN_BE_BUN = "1";
+  return {
+    argv: [
+      "/usr/bin/env",
+      "BUN_BE_BUN=1",
+      "KIMCHI_MEMORY=off",
+      execPath,
+      "--no-env-file",
+      "--config=/dev/null",
+      entry,
+    ],
+    env,
+  };
 }
 
 /** Writes through a sibling temp file, so a reader never sees a half-written config. */
