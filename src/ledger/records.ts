@@ -1874,7 +1874,9 @@ export function outboxClaimsSql(entityPlaceholders: readonly string[], paged: bo
 }
 
 /** Cursor lookup keeps raw and realpath aliases interchangeable on the pinned journal tree.
- *  A removed path keeps its literal identity rather than losing the row to realpath failure. */
+ *  A removed path keeps its literal identity rather than losing the row to realpath failure.
+ *  The importer stores every cursor under this path; a lookup that finds none there falls back
+ *  to the literal spelling, where an earlier release may have stored it. */
 export function journalCursorLookupPath(path: string): string {
   try {
     return pinAgentDir(path);
@@ -2333,7 +2335,8 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
     },
     diagnostic: (code) => runMutation(() => bumpDiagnostic.run(code, Date.now())),
     dataVersion: () => (dataVersionStmt.get()?.data_version ?? 0) + ownCommits,
-    getJournalCursor: (path) => getCursor.get(journalCursorLookupPath(path)) ?? undefined,
+    getJournalCursor: (path) =>
+      getCursor.get(journalCursorLookupPath(path)) ?? getCursor.get(path) ?? undefined,
     putJournalCursor: (cursor) =>
       runMutation(() =>
         putCursor.run(

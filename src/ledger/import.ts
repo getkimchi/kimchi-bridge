@@ -12,7 +12,7 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
   journalParser,
@@ -29,6 +29,7 @@ import {
   type ImportEntry,
   importBatchInTx,
   type JournalCursor,
+  journalCursorLookupPath,
   type RecordBackend,
   rebuildWorkSliced,
   spoolDirectory,
@@ -536,9 +537,58 @@ function syncWorkJournals(agentDir: string): string[] {
   return paths;
 }
 
+/** The other spellings a journal's cursor may be stored under: the one this caller listed it
+ *  by, and the one built from the agent directory as the host spells it. An earlier release
+ *  keyed cursors by the host's spelling, which differs from the real path whenever the agent
+ *  directory is reached through a symbolic link. */
+function journalAliases(agentDir: string, path: string, listedAs: string | undefined): string[] {
+  const aliases: string[] = [];
+  if (listedAs !== undefined && listedAs !== path) aliases.push(listedAs);
+  const pinned = pinnedAgentDirIfPresent(agentDir);
+  if (pinned !== undefined && pinned !== agentDir) {
+    const inside = relative(pinned, path);
+    if (inside !== "" && !inside.startsWith("..") && !isAbsolute(inside)) {
+      const hostSpelling = join(agentDir, inside);
+      if (hostSpelling !== path && !aliases.includes(hostSpelling)) aliases.push(hostSpelling);
+    }
+  }
+  return aliases;
+}
+
+/** A journal whose cursor is stored under another spelling of its path continues from that
+ *  cursor: the cursor and the journal's notes move to the real path in one transaction, so
+ *  nothing is read again and no later lookup can find two cursors for one file. The cursor
+ *  still carries the file identity and prefix hash every import validates before trusting it. */
+function adoptAliasedCursor(
+  agentDir: string,
+  backend: RecordBackend,
+  path: string,
+  listedAs: string | undefined,
+  checkBudget?: () => void,
+): JournalCursor | undefined {
+  for (const alias of journalAliases(agentDir, path, listedAs)) {
+    const stored = backend.getJournalCursor(alias);
+    if (stored?.path !== alias) continue;
+    const adopted = { ...stored, path };
+    checkBudget?.();
+    backend.tx(() => {
+      backend.putJournalCursor(adopted);
+      backend.deleteJournalCursor(alias);
+      for (const notes of [COVERAGE_NOTES, TAIL_NOTES, REVERIFY_NOTES]) {
+        const body = backend.getNote(notes, alias);
+        if (body === undefined) continue;
+        if (backend.getNote(notes, path) === undefined) backend.putNote(notes, path, body);
+        backend.deleteNote(notes, alias);
+      }
+    });
+    return adopted;
+  }
+  return undefined;
+}
+
 function importJournalFiles(
   agentDir: string,
-  journals: string[],
+  listed: string[],
   {
     maxBytes = WINDOW_BYTES,
     onRecordProblem: onProblem,
@@ -552,13 +602,25 @@ function importJournalFiles(
   checkBudget?.();
   const result: ImportResult = { files: [], anomalies: [], problems: [], imported: 0, skipped: 0 };
   const backend = backendFor(agentDir);
+  // One spelling per journal: its cursor, its notes and this module's memos are read, written
+  // and deleted under the real path, however the caller spelled it. A cursor written under one
+  // spelling and looked up under another is never found, and the import would start over on
+  // every call.
+  const spelling = new Map<string, string>();
+  const journals = listed.map((listedAs) => {
+    const path = journalCursorLookupPath(listedAs);
+    if (path !== listedAs) spelling.set(path, listedAs);
+    return path;
+  });
   const start =
     until === undefined ? 0 : Math.max(0, journals.indexOf(stopped.get(agentDir) ?? ""));
   const ordered = [...journals.slice(start), ...journals.slice(0, start)];
   for (let journalIndex = 0; journalIndex < ordered.length; journalIndex += 1) {
     const path = ordered[journalIndex];
     checkBudget?.();
-    const cursor = backend.getJournalCursor(path);
+    const cursor =
+      backend.getJournalCursor(path) ??
+      adoptAliasedCursor(agentDir, backend, path, spelling.get(path), checkBudget);
     // A journal with saved problems is re-read from the start once per process: the note describes an
     // older state of the file, and only a clean re-import can prove it stale. Problems the note
     // already holds are not reported again while it re-verifies, so a still-damaged journal stays
@@ -906,7 +968,8 @@ export async function importJournals(
   agentDir: string,
   options: ImportOptions = {},
 ): Promise<ImportResult> {
-  const journals = await workJournals(agentDir);
+  // The same spelling importJournalFiles keys every cursor, note and memo by.
+  const journals = (await workJournals(agentDir)).map(journalCursorLookupPath);
   if (!options.verifyCapturePrefix) return importJournalFiles(agentDir, journals, options, true);
   const backend = backendFor(agentDir);
   const result: ImportResult = { files: [], anomalies: [], problems: [], imported: 0, skipped: 0 };
@@ -1071,9 +1134,11 @@ function retireImportedSpool(agentDir: string, files: string[], checkBudget?: ()
       } finally {
         closeSync(fd);
       }
+      // The cursor and the notes are read and deleted under the spelling the importer stored.
       const problems =
-        coverageProblems(backend, path).length + coverageProblems(backend, path, TAIL_NOTES).length;
-      backend.tx(() => backend.deleteJournalCursor(path));
+        coverageProblems(backend, cursor.path).length +
+        coverageProblems(backend, cursor.path, TAIL_NOTES).length;
+      backend.tx(() => backend.deleteJournalCursor(cursor.path));
       if (problems === 0) {
         unlinkSync(claim);
       } else {
