@@ -21,7 +21,7 @@ import type { Config } from "./settings.ts";
 import { stateRoot } from "./settings.ts";
 import type { SignIn } from "./kimchi.ts";
 import { baseUrl, kimchiSignIn } from "./kimchi.ts";
-import { cliEntry, lockSync, writeFileAtomic } from "./platform.ts";
+import { type CliEntry, cliEntry, lockSync, writeFileAtomic } from "./platform.ts";
 import {
   bearerToken,
   endpointsForCredential,
@@ -865,9 +865,27 @@ function systemdUnitPath(): string {
   return join(homeDir(), ".config", "systemd", "user", "kimchi-bridge-gateway.service");
 }
 
-function installService(entry: string[]): "launchd" | "systemd" | null {
+interface ServiceProcessResult {
+  status?: number | null;
+  error?: Error;
+}
+
+type ServiceProcess = (command: string, args: string[]) => ServiceProcessResult;
+
+export interface InstallServiceOptions {
+  platform?: NodeJS.Platform;
+  run?: ServiceProcess;
+}
+
+export function installService(
+  entry: CliEntry,
+  options: InstallServiceOptions = {},
+): "launchd" | "systemd" | null {
   if (serviceEnvOff()) return null;
-  if (process.platform === "darwin") {
+  const platform = options.platform ?? process.platform;
+  const run = (command: string, args: string[]): ServiceProcessResult =>
+    options.run ? options.run(command, args) : spawnSync(command, args, { stdio: "ignore" });
+  if (platform === "darwin") {
     try {
       const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -876,7 +894,7 @@ function installService(entry: string[]): "launchd" | "systemd" | null {
   <key>Label</key><string>${SERVICE_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-${entry.map((part) => `    <string>${part}</string>`).join("\n")}
+${entry.argv.map((part) => `    <string>${part}</string>`).join("\n")}
     <string>gateway</string>
     <string>run</string>
   </array>
@@ -891,26 +909,24 @@ ${entry.map((part) => `    <string>${part}</string>`).join("\n")}
       const path = launchAgentPath();
       writeFileAtomic(path, plist, 0o644);
       const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-      const result = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, path], { stdio: "ignore" });
+      const result = run("launchctl", ["bootstrap", `gui/${uid}`, path]);
       if (result.status !== 0) {
         // An already-bootstrapped label answers with a bootstrap failure;
         // kickstart covers the reload case.
-        spawnSync("launchctl", ["kickstart", "-k", `gui/${uid}/${SERVICE_LABEL}`], {
-          stdio: "ignore",
-        });
+        run("launchctl", ["kickstart", "-k", `gui/${uid}/${SERVICE_LABEL}`]);
       }
       return "launchd";
     } catch {
       return null;
     }
   }
-  if (process.platform === "linux") {
+  if (platform === "linux") {
     try {
       const unit = `[Unit]
 Description=Kimchi bridge LLM gateway proxy
 
 [Service]
-ExecStart=${entry.join(" ")} gateway run
+ExecStart=${entry.argv.join(" ")} gateway run
 Restart=always
 
 [Install]
@@ -918,11 +934,9 @@ WantedBy=default.target
 `;
       const path = systemdUnitPath();
       writeFileAtomic(path, unit, 0o644);
-      const reload = spawnSync("systemctl", ["--user", "daemon-reload"], { stdio: "ignore" });
+      const reload = run("systemctl", ["--user", "daemon-reload"]);
       if (reload.error) return null;
-      spawnSync("systemctl", ["--user", "enable", "--now", "kimchi-bridge-gateway"], {
-        stdio: "ignore",
-      });
+      run("systemctl", ["--user", "enable", "--now", "kimchi-bridge-gateway"]);
       return "systemd";
     } catch {
       return null;
@@ -990,12 +1004,14 @@ function log(line: string): void {
   }
 }
 
-function spawnDaemon(): void {
-  const child = Bun.spawn([...cliEntry(), "gateway", "run"], {
+export function spawnDaemon(spawn: typeof Bun.spawn = Bun.spawn): void {
+  const launch = cliEntry();
+  const child = spawn([...launch.argv, "gateway", "run"], {
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",
     detached: true,
+    env: launch.env,
   });
   child.unref();
 }

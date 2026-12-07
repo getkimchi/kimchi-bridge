@@ -219,14 +219,15 @@ export async function run(
     // shells driven by agents may not wait that long, so run detached there.
     const detached = values.detached || (!values.foreground && !process.stdout.isTTY);
     if (detached) {
+      const launch = cliEntry();
       const child = Bun.spawn(
         [
-          ...cliEntry(),
+          ...launch.argv,
           "login",
           "--foreground",
           ...args.slice(1).filter((arg) => arg !== "--detached"),
         ],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true },
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env: launch.env },
       );
       child.unref();
       // Give the detached sign-in a moment to record its URL for the message.
