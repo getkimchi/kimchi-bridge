@@ -1675,35 +1675,44 @@ function projectionRows(
   backend: RecordBackend,
   head: WorkHead,
   onSet?: (collection: Collection, row: Row) => void,
-  write: (log: LogName, key: string, row: Row, pos: number) => void = (log, key, row, pos) =>
-    backend.putRow(head.workId, log, key, row, pos),
+  plan?: (log: LogName, key: string, row: Row, pos: number) => void,
 ): SummaryRows {
   const { workId, logs } = head;
   /** Stored size of each row this fold has seen; undefined while the key is new. */
   const sizes = new Map<string, number | undefined>();
+  /** The serialized rows a planned fold has queued and not written: the store cannot show them
+   *  yet, so a later record of the same batch that merges onto the same row reads its row here.
+   *  A fold that writes directly needs none; the store already returns what it wrote. */
+  const queued = plan ? new Map<string, string>() : undefined;
   const get = (log: LogName, key: string) => {
-    const row = backend.getRow(workId, log, key);
-    sizes.set(`${log}\u0000${key}`, row && Buffer.byteLength(JSON.stringify(row)));
+    const id = `${log}\u0000${key}`;
+    const body = queued?.get(id);
+    // Parsed afresh on every read: the merge edits the row it is handed, as it does a stored one.
+    const row = body === undefined ? backend.getRow(workId, log, key) : (JSON.parse(body) as Row);
+    sizes.set(id, row && Buffer.byteLength(body ?? JSON.stringify(row)));
     return row;
   };
   const put = (log: LogName, key: string, row: Row) => {
     const id = `${log}\u0000${key}`;
     if (!sizes.has(id)) get(log, key);
     const previous = sizes.get(id);
-    const bytes = Buffer.byteLength(JSON.stringify(row));
+    const body = JSON.stringify(row);
+    const bytes = Buffer.byteLength(body);
     logs[log] ??= { generation: 1, bytes: 0, rows: 0 };
     const meta = logs[log];
     if (previous === undefined) {
       meta.rows++;
       meta.bytes += bytes + 1;
     } else meta.bytes += bytes - previous;
-    write(log, key, row, meta.rows);
+    if (plan) plan(log, key, row, meta.rows);
+    else backend.putRow(workId, log, key, row, meta.rows);
+    queued?.set(id, body);
     sizes.set(id, bytes);
   };
   const sessions = {
     add(sessionId: string) {
       const key = ROW_KEYS.sessions({ sessionId });
-      // A repeated session in one planned batch is already queued, though not visible to get().
+      // A repeated session in one batch was already added by this fold.
       if (!sizes.has(`sessions\u0000${key}`)) put("sessions", key, { sessionId });
     },
   };
