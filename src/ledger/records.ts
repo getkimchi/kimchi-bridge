@@ -1769,13 +1769,40 @@ export function seedProjectionRows(agentDir: string, view: WorkSummaryView): voi
   });
 }
 
-/** Timeout-free capture/read of one session's records, used by `getWorkId` identity resolution. */
+/** When a stored record says it was recorded; undefined when it carries no usable time. */
+function storedRecordedAt(row: StoredRecord): number | undefined {
+  try {
+    const recordedAt = (JSON.parse(row.body) as { recordedAt?: unknown }).recordedAt;
+    const time = typeof recordedAt === "string" ? Date.parse(recordedAt) : Number.NaN;
+    return Number.isFinite(time) ? time : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Timeout-free capture/read of one session's records, used by `getWorkId` identity resolution.
+ *  The session's work is its last `work` record in stored order, with one exception: stored
+ *  order is capture order only among direct captures, and file order only among imported
+ *  records. A record the importer delivers late (a capture parked in the spool while another
+ *  process held the writer, or a legacy journal line) is stored behind captures the session
+ *  made after it, so an imported record that was recorded before the direct capture it would
+ *  displace does not displace it. Records without a usable time keep stored order. */
 export function ledgerSessionInfo(
   agentDir: string,
   sessionId: string,
 ): { work: WorkRecord | undefined; recordCount: number } {
   const rows = backendFor(agentDir).readRecords({ sessionId });
-  const last = rows.filter((row) => row.type === "work").at(-1);
+  let last: StoredRecord | undefined;
+  for (const row of rows) {
+    if (row.type !== "work") continue;
+    // sourceOffset is the importer's position in its source file; a direct capture has none.
+    if (last && last.sourceOffset === null && row.sourceOffset !== null) {
+      const captured = storedRecordedAt(last);
+      const imported = storedRecordedAt(row);
+      if (captured !== undefined && imported !== undefined && imported < captured) continue;
+    }
+    last = row;
+  }
   return {
     work: last ? (JSON.parse(last.body) as WorkRecord) : undefined,
     recordCount: rows.length,
