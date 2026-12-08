@@ -31,6 +31,7 @@ import {
   type WorkSummaryView,
 } from "./row-log.js";
 import {
+  acquireWriterEpoch,
   BUSY_TIMEOUT_MS,
   CAPTURE_BUSY_TIMEOUT_MS,
   currentLedgerWriteFence,
@@ -132,6 +133,9 @@ export interface RecordBackend {
   /** The persisted writer epoch of this backend's store, for the file-write fence check; absent
    * on backends without a cross-process store (the in-memory double). */
   writerEpoch?(): number;
+  /** Bumps the persisted writer epoch on this backend's own connection and returns the new
+   * value (store.ts, acquireWriterEpoch); absent on backends without a cross-process store. */
+  acquireWriterEpoch?(): number;
   /** Measured write-transaction durations of this backend's connection, for the bounded-
    * transaction budget; absent on backends that do not measure (the in-memory double). */
   txDurations?(): TxDurations;
@@ -314,6 +318,16 @@ export function assertLedgerWritable(agentDir: string): void {
     if (held !== fence.epoch) throw new LedgerFencedError(held, fence.epoch);
   }
   fence.assertWritable();
+}
+
+/** Grants a new writer epoch from the ledger connection this process already holds for the
+ * agent directory, for a lease holder that has no store of its own (a session granting a
+ * reconciliation pass). The holder calls it once per pass it grants, outside any fenced context
+ * of that agent directory, and passes the result as `PassInput.epoch`; every pass granted an
+ * earlier epoch is fenced out from then on. Undefined when the backend has no cross-process
+ * store (the in-memory double): there is no epoch to move, and the pass runs unfenced. */
+export function acquireLedgerWriterEpoch(agentDir: string): number | undefined {
+  return backendFor(agentDir).acquireWriterEpoch?.();
 }
 
 export function backendFor(agentDir: string): RecordBackend {
@@ -2192,6 +2206,7 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
   return {
     tx: runTx,
     writerEpoch: () => readWriterEpoch(db),
+    acquireWriterEpoch: () => acquireWriterEpoch(store),
     prepareHeadPublication: (bodyBytes) => prepareHeadPublication(db, bodyBytes),
     txDurations: () => txDurations(store),
     resetTxDurations: () => resetTxDurations(store),

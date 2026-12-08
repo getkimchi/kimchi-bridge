@@ -56,6 +56,7 @@ it("exports the public ledger API through the package barrel", () => {
     "LedgerSchemaError",
     "LedgerFencedError",
     "acquireWriterEpoch",
+    "acquireLedgerWriterEpoch",
     "readWriterEpoch",
     "withLedgerWriteFence",
     "currentLedgerWriteFence",

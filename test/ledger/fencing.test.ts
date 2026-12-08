@@ -4,13 +4,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "bun:test";
 import type { WorkRecord } from "../../src/ledger/work-record.js";
+import { createMemoryRecords } from "../../src/ledger/memory-records.js";
 import {
+  acquireLedgerWriterEpoch,
   backendFor,
   capture,
   closeBackends,
   diagnostic,
   readRecords,
   setNote,
+  useBackendFactory,
 } from "../../src/ledger/records.js";
 import {
   acquireWriterEpoch,
@@ -45,6 +48,7 @@ function agentDir(): string {
 }
 afterEach(() => {
   closeBackends();
+  useBackendFactory(null);
   while (dirs.length) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
@@ -243,6 +247,42 @@ it("a pass granted the live epoch imports; a stale epoch writes nothing", async 
     writer.close();
   }
 }, 30_000);
+
+it("a lease holder grants epochs from the ledger connection it already has", async () => {
+  // No store of its own: the holder is a session whose ledger backend is long since open.
+  const first = agentDir();
+  seedJournal(first);
+  expect(readRecords(first)).toHaveLength(0);
+  const older = acquireLedgerWriterEpoch(first);
+  const newer = acquireLedgerWriterEpoch(first);
+  expect(older).toBe(1);
+  expect(newer).toBe(2);
+  const reader = openStore(first);
+  try {
+    expect(readWriterEpoch(reader.db)).toBe(2);
+  } finally {
+    reader.close();
+  }
+  // The pass granted the older epoch is fenced out: its journal import writes nothing.
+  await runReconciliationPass({ files: true, epoch: older }, passHost(first), {
+    signal: new AbortController().signal,
+    assertLease: () => {},
+  });
+  expect(readRecords(first)).toHaveLength(0);
+  // The pass granted the newest one imports.
+  await runReconciliationPass({ files: true, epoch: newer }, passHost(first), {
+    signal: new AbortController().signal,
+    assertLease: () => {},
+  });
+  expect(readRecords(first)).toHaveLength(1);
+}, 30_000);
+
+it("a backend without a cross-process store grants no epoch", () => {
+  const dir = agentDir();
+  const memory = createMemoryRecords();
+  useBackendFactory(() => memory);
+  expect(acquireLedgerWriterEpoch(dir)).toBeUndefined();
+});
 
 it("an inline pass fenced out by a later handover does not fence the session's capture", async () => {
   const dir = agentDir();
