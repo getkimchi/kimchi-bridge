@@ -8,9 +8,11 @@
  * bridge build and the agent directory it expects. The worker refuses (error,
  * non-zero exit) on any mismatch — no mixed versions ever touch one ledger —
  * and refuses an agent directory other than the one it inherited through
- * KIMCHI_CODING_AGENT_DIR. It exits on stdin EOF (parent death), within 2 s,
- * and after 10 idle minutes. Nothing here may import src/platform.ts or
- * bun:ffi: the worker must run on Windows too.
+ * KIMCHI_CODING_AGENT_DIR. It exits on stdin EOF (parent death), within 2 s
+ * even when the main thread is blocked in a synchronous ledger call (the
+ * stdin reader thread then ends the process), and after 10 idle minutes.
+ * Nothing here may import src/platform.ts or bun:ffi: the worker must run on
+ * Windows too.
  */
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -55,8 +57,11 @@ function workerIdleExitMs(env: NodeJS.ProcessEnv = process.env): number {
   }
   return IDLE_EXIT_MS;
 }
-/** Parent death must end the worker well within 2 s of stdin EOF. */
-const PARENT_GONE_EXIT_MS = 1900;
+/** Parent death must end the worker well within 2 s of stdin EOF. This is how long the pass in
+ *  flight gets to unwind before the main thread exits anyway; it stays under the reader
+ *  thread's own bound (host-client.ts, PARENT_GONE_FORCE_EXIT_MS), which ends the process when
+ *  the main thread is inside a synchronous call and cannot run this timer at all. */
+const PARENT_GONE_EXIT_MS = 1500;
 
 /** A pass message with the moment the worker received it; the budget runs from receipt. */
 interface QueuedPass {

@@ -73,6 +73,12 @@ const RID_SHIFT = 3;
 const RID_MASK = 0x0fffffff;
 /** How often the main thread bounds newly observed arrivals on its own monotonic clock. */
 const ANCHOR_PERIOD_MS = 50;
+/** How long after stdin ends (or fails) the reader thread waits before it ends the process
+ *  itself. The main thread leaves on its own well before this (main.ts, PARENT_GONE_EXIT_MS)
+ *  unless it is inside a synchronous call it cannot be woken from — SQLite's busy wait on a
+ *  held writer lasts up to 5 s, and the integrity check has no budget — and then only the
+ *  reader thread still runs. Under the 2 s the entry point promises for parent death. */
+export const PARENT_GONE_FORCE_EXIT_MS = 1700;
 
 /** Packs a slot owner into one word: state in the low bits, rid above. */
 /** The next request id: cycles through 1..RID_MASK, never the zero the wire forbids. */
@@ -238,6 +244,13 @@ function gone() {
   Atomics.store(ia, ${COMBINED}, ${STATE_PARENT_GONE});
   Atomics.notify(ia, ${COMBINED});
   parentPort.postMessage({ eof: true });
+  // The main thread exits once it handles that note. Inside a synchronous call it cannot, so
+  // this thread — the only one still running — ends the process when the bound runs out. A
+  // thread's process.exit would end only the thread; the kill ends the process on every
+  // platform, and an open write transaction rolls back like after any crash.
+  setTimeout(() => {
+    try { process.kill(process.pid, "SIGKILL"); } catch { /* nothing else can end it from here */ }
+  }, ${PARENT_GONE_FORCE_EXIT_MS});
 }
 function onLine(line) {
   let parsed;
