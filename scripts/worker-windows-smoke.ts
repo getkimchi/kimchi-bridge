@@ -15,6 +15,9 @@
  *   - parent death by KILL (not a clean stdin end), with a sibling child of that
  *     parent still alive: the worker exits within its promised bound, both when
  *     idle and when its main thread is blocked on a busy ledger writer.
+ *     On Windows the sibling can die with the killed parent (seen on a windows-latest
+ *     runner); the script then reports that the inherited-pipe case was not exercised
+ *     and still holds the worker to its bound.
  *
  * Nothing touches the network: every endpoint is a closed local port. The
  * script runs the same checks on macOS and Linux. Exit code 0 means all held.
@@ -385,7 +388,11 @@ async function firstStdoutLine(
  * must still be gone within its bound. With `blocked`, the worker's main thread is inside
  * SQLite's busy wait on a writer this process holds when the parent dies.
  */
-async function parentDeath(bundle: string, agentDir: string, blocked: boolean): Promise<number> {
+async function parentDeath(
+  bundle: string,
+  agentDir: string,
+  blocked: boolean,
+): Promise<{ elapsedMs: number; siblingSurvived: boolean }> {
   const state = blocked ? "blocked on the ledger writer" : "idle";
   let holder: Database | undefined;
   if (blocked) {
@@ -424,11 +431,12 @@ async function parentDeath(bundle: string, agentDir: string, blocked: boolean): 
       await Bun.sleep(20);
     }
     const elapsed = Date.now() - killedAt;
-    if (!alive(sibling))
+    const siblingSurvived = alive(sibling);
+    if (!siblingSurvived && process.platform !== "win32")
       fail("the sibling child died with the parent, so the check did not cover its case");
     if (elapsed > PARENT_DEATH_BOUND_MS + OBSERVE_SLACK_MS)
       fail(`the worker took ${elapsed} ms to exit after its parent was killed (${state})`);
-    return elapsed;
+    return { elapsedMs: elapsed, siblingSurvived };
   } finally {
     parent.kill(9);
     killPid(pids.worker);
@@ -538,11 +546,24 @@ async function main(): Promise<void> {
         `worker-windows smoke: a trailing separator is accepted; ${await alternateSpelling(bundle, agentDir)}`,
       );
 
-    const idle = await parentDeath(bundle, agentDir, false);
-    const blocked = await parentDeath(bundle, agentDir, true);
-    console.log(
-      `worker-windows smoke: a killed parent with a live sibling ended the worker in ${idle} ms idle, ${blocked} ms blocked on the ledger writer`,
+    const { elapsedMs: idle, siblingSurvived: idleSiblingSurvived } = await parentDeath(
+      bundle,
+      agentDir,
+      false,
     );
+    const { elapsedMs: blocked, siblingSurvived: blockedSiblingSurvived } = await parentDeath(
+      bundle,
+      agentDir,
+      true,
+    );
+    if (idleSiblingSurvived && blockedSiblingSurvived)
+      console.log(
+        `worker-windows smoke: a killed parent with a live sibling ended the worker in ${idle} ms idle, ${blocked} ms blocked on the ledger writer`,
+      );
+    else
+      console.log(
+        `worker-windows smoke: a killed parent ended the worker in ${idle} ms idle, ${blocked} ms blocked on the ledger writer; the sibling child died with the parent, so the inherited-pipe case was not exercised on this platform`,
+      );
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
