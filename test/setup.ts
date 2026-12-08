@@ -1,3 +1,4 @@
+import { beforeEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,6 +32,10 @@ process.on("exit", () => rmSync(serviceTools, { recursive: true, force: true }))
 const bridgeHome = mkdtempSync(join(tmpdir(), "kimchi-bridge-test-state-"));
 // Keep service markers and gateway state out of the developer's real state folder.
 process.env.KIMCHI_BRIDGE_HOME = bridgeHome;
+// Some test files clear the variable when they finish; put it back before every test.
+beforeEach(() => {
+  process.env.KIMCHI_BRIDGE_HOME ??= bridgeHome;
+});
 process.on("exit", () => rmSync(bridgeHome, { recursive: true, force: true }));
 
 // Service installation is off by default in tests; removal still runs and reaches only the fakes.
