@@ -310,6 +310,10 @@ export function runReconciliationPass(
           channels.reporting = rejected(error, channelSignal);
         }
       }
+      // A channel can catch the failed assertion itself and return normally (reporting stops
+      // on its aborted signal without rethrowing), so the lease is checked once more after the
+      // last channel: a pass that lost its lease always rejects and never reports a channel ok.
+      if (leaseFailure) throw leaseFailure;
       return {
         nextRepository,
         channels,
