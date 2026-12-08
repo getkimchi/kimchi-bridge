@@ -667,6 +667,22 @@ function blockingCaptureCommit(commit: () => void): void {
   }
 }
 
+/** Whether this capture may park its record in the spool. The session's own capture always may.
+ * A capture issued inside a reconciliation pass's write fence may only while the pass is still
+ * the writer: the spool append is a plain file write that no transaction surrounds, and the
+ * writer is busy precisely when a new lease holder is at work, so an unchecked append would
+ * hand a fenced-out pass's record to the new holder's next spool import. The fence check throws
+ * (the epoch moved, or the writable hook refused), which fails the capture like a fenced
+ * transaction would. Without an open backend the epoch cannot be read inside the capture
+ * window; the record then takes the blocking commit, whose transaction carries the fence. */
+function captureMaySpool(agentDir: string): boolean {
+  const fence = currentLedgerWriteFence();
+  if (!fence || fence.agentDir !== agentDir) return true;
+  if (!backends.has(agentDir)) return false;
+  assertLedgerWritable(agentDir);
+  return true;
+}
+
 export function capture(agentDir: string, record: WorkRecord, sourcePath: string | null): void {
   // The total bounded-return budget: planning, the busy wait and the spool append must all
   // fit inside the capture acceptance window (round-6 failure-010: a hoisted plan on a
@@ -763,7 +779,7 @@ export function capture(agentDir: string, record: WorkRecord, sourcePath: string
     backend = captureBackendFor(agentDir, remainingBudgetMs());
   } catch (error) {
     if (!isBusyError(error)) throw error;
-    if (spoolCaptureLine(agentDir, record.sessionId, line)) return;
+    if (captureMaySpool(agentDir) && spoolCaptureLine(agentDir, record.sessionId, line)) return;
     blockingCaptureCommit(() => commitInto(backendFor(agentDir)));
     return;
   }
@@ -781,7 +797,7 @@ export function capture(agentDir: string, record: WorkRecord, sourcePath: string
   const commit = () => commitPlanned(backend, planned);
   const busyMs = remainingBudgetMs();
   if (busyMs > 0 && backend.tryCaptureTx(commit, busyMs)) return;
-  if (spoolCaptureLine(agentDir, record.sessionId, line)) return;
+  if (captureMaySpool(agentDir) && spoolCaptureLine(agentDir, record.sessionId, line)) return;
   blockingCaptureCommit(() => commitInto(backendFor(agentDir)));
 }
 
