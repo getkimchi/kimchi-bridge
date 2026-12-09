@@ -871,6 +871,15 @@ describe("account-fenced reporting delivery", () => {
     const currentKey = accountKey({ ...content.account, apiUrl: "https://api.cast.ai" });
     endpoint = "https://api.cast.ai";
     await seedCoverageEvents(currentKey, 400, [legacyKey, currentKey]);
+    const backend = backendFor(directory);
+    // Fix adaptive feedback so fsync latency cannot change this fixed-size delivery assertion.
+    spyOn(backend, "txDurations").mockReturnValue({
+      count: 0,
+      totalMs: 0,
+      maxMs: 1,
+      lastMs: 1,
+      buckets: [],
+    });
     acceptEventBatches();
     await deliverEvents(directory, "/project", new AbortController().signal, () => {});
     expect(eventUploads()).toHaveLength(4);
