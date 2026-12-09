@@ -27,6 +27,7 @@ import {
   runDaemon,
   saveGatewayState,
   status,
+  stop,
   writeClaudeDesktopConfig,
   type GatewayModel,
   type GatewayState,
@@ -52,10 +53,12 @@ let previousRoot: string | undefined;
 let previousBase: string | undefined;
 let previousHome: string | undefined;
 let previousXdg: string | undefined;
+let previousService: string | undefined;
 const cleanups: (() => void)[] = [];
 beforeEach(() => {
   previousRoot = process.env.KIMCHI_BRIDGE_HOME;
   previousBase = process.env.KIMCHI_BASE_URL;
+  previousService = process.env.KIMCHI_BRIDGE_SERVICE;
   root = mkdtempSync(join(tmpdir(), "kimchi-bridge-gateway-"));
   // Kimchi's saved sign-in is read from HOME; never the developer's own.
   previousHome = process.env.HOME;
@@ -74,7 +77,8 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
   rmSync(root, { recursive: true, force: true });
   delete process.env.KIMCHI_BRIDGE_CONFIG_HOME;
-  delete process.env.KIMCHI_BRIDGE_SERVICE;
+  if (previousService === undefined) delete process.env.KIMCHI_BRIDGE_SERVICE;
+  else process.env.KIMCHI_BRIDGE_SERVICE = previousService;
   delete process.env.KIMCHI_BRIDGE_DAEMON;
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
@@ -85,6 +89,20 @@ afterEach(() => {
   if (previousRoot === undefined) delete process.env.KIMCHI_BRIDGE_HOME;
   else process.env.KIMCHI_BRIDGE_HOME = previousRoot;
 });
+test("stop records its service removal in the preload's fake-tools log", () => {
+  const tools = process.env.KIMCHI_TEST_SERVICE_TOOLS;
+  expect(tools).toBeDefined();
+  const log = join(tools!, "calls.log");
+  const before = existsSync(log) ? readFileSync(log, "utf8") : "";
+
+  stop();
+
+  const added = readFileSync(log, "utf8").slice(before.length).split("\n").filter(Boolean);
+  const removal =
+    process.platform === "darwin" ? "launchctl bootout " : "systemctl --user disable --now ";
+  expect(added.some((line) => line.startsWith(removal))).toBe(true);
+});
+
 function server(handler: (request: Request) => Response | Promise<Response>): string {
   const running = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
   cleanups.push(() => running.stop(true));
@@ -1277,7 +1295,7 @@ test("re-enable removes the models an rc.21 bridge wrote once the org gains Clau
   expect(claudeEnv().ANTHROPIC_BASE_URL).toBe("http://127.0.0.1:8766/anthropic");
 });
 
-test("the launchd service waits while another daemon holds the port instead of exiting into a restart", async () => {
+test("the launchd and systemd services wait while another daemon holds the port instead of exiting into a restart", async () => {
   process.env.KIMCHI_BASE_URL = modelsEndpoint();
   oauthCredential();
   const fake = server((request) =>
@@ -1288,21 +1306,33 @@ test("the launchd service waits while another daemon holds the port instead of e
   saveGatewayState({ enabled: true, mode: "proxy", port: Number(new URL(fake).port) });
   // A daemon started any other way, such as from a hook, leaves at once.
   await runDaemon();
-  process.env.XPC_SERVICE_NAME = "dev.kimchi.bridge.gateway";
-  process.env.KIMCHI_BRIDGE_SERVICE_WAIT_MS = "20";
+  const previousEnvironment = {
+    XPC_SERVICE_NAME: process.env.XPC_SERVICE_NAME,
+    KIMCHI_BRIDGE_RUN_AS_SERVICE: process.env.KIMCHI_BRIDGE_RUN_AS_SERVICE,
+    KIMCHI_BRIDGE_SERVICE_WAIT_MS: process.env.KIMCHI_BRIDGE_SERVICE_WAIT_MS,
+  };
   cleanups.push(() => {
+    for (const [key, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.KIMCHI_BRIDGE_SERVICE_WAIT_MS = "20";
+  for (const variable of ["XPC_SERVICE_NAME", "KIMCHI_BRIDGE_RUN_AS_SERVICE"] as const) {
     delete process.env.XPC_SERVICE_NAME;
-    delete process.env.KIMCHI_BRIDGE_SERVICE_WAIT_MS;
-  });
-  let settled = false;
-  const run = runDaemon().then(() => {
-    settled = true;
-  });
-  await Bun.sleep(200);
-  expect(settled).toBe(false);
-  saveGatewayState({ ...loadGatewayState(), enabled: false });
-  await run;
-  expect(settled).toBe(true);
+    delete process.env.KIMCHI_BRIDGE_RUN_AS_SERVICE;
+    process.env[variable] = variable === "XPC_SERVICE_NAME" ? "dev.kimchi.bridge.gateway" : "1";
+    saveGatewayState({ ...loadGatewayState(), enabled: true });
+    let settled = false;
+    const run = runDaemon().then(() => {
+      settled = true;
+    });
+    await Bun.sleep(200);
+    expect(settled).toBe(false);
+    saveGatewayState({ ...loadGatewayState(), enabled: false });
+    await run;
+    expect(settled).toBe(true);
+  }
 });
 
 test("proxyRequest injects the fresh bearer and org header, passes the body, and retries once on 401", async () => {
