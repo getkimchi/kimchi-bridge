@@ -312,8 +312,20 @@ it("a warm grant fails within the capture window while another process holds the
   } finally {
     await holder.done;
   }
-  // This successful ordinary write also proves the failed grant restored the normal busy timeout.
   expect(acquireLedgerWriterEpoch(dir)).toBe(first + 1);
+}, 10_000);
+
+it("a failed grant leaves the connection's normal busy timeout in place", async () => {
+  const dir = agentDir();
+  expect(acquireLedgerWriterEpoch(dir)).toBe(1);
+  const holder = await holdWriter(dir, 1500);
+  try {
+    expect(() => acquireLedgerWriterEpoch(dir)).toThrow(LedgerBusyError);
+    setNote(dir, "w", "busy-timeout", "restored");
+  } finally {
+    await holder.done;
+  }
+  expect(backendFor(dir).getNote("w", "busy-timeout")).toBe("restored");
 }, 10_000);
 
 it("a cold grant fails within the capture window while another process holds the writer", async () => {
