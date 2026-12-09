@@ -11,7 +11,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { compiledBinary } from "./platform.ts";
 import assetsJson from "../.generated/install-assets.json";
+
+export { compiledBinary };
 
 declare const BUILD_VERSION: string | undefined;
 
@@ -57,14 +60,6 @@ export function buildVersion(): string {
       `this build carries no release version; build it with bun build --compile --define BUILD_VERSION='"vX.Y.Z"'`,
     );
   return version;
-}
-
-/**
- * The compiled binary this process runs from; undefined when bun runs a script or Kimchi's
- * bundle. A compiled binary's entry lives in its embedded /$bunfs/ file system.
- */
-export function compiledBinary(): string | undefined {
-  return Bun.main.startsWith("/$bunfs/") ? process.execPath : undefined;
 }
 
 const sameBytes = (a: string, b: string): boolean => {
