@@ -171,13 +171,16 @@ it("does not report an unfinished import when the slice clock expires after the 
   expect(readWorkRecords(agentDir, undefined, () => {})).toEqual([work]);
 });
 
-it("does not report an unfinished import when the journals left in the pass are already consumed", () => {
+it("does not report an unfinished import when the journals left in the pass are already consumed", async () => {
   // Same false signal one journal wider: the clock expires after the journal that had
   // unread bytes, and the remaining journals in the pass are settled, so nothing is
   // outstanding even though the loop stopped early.
   const { agentDir, path } = journal([work]);
   const settled = join(agentDir, "work-attribution", "settled.jsonl");
   writeFileSync(settled, `${JSON.stringify({ ...work, sessionId: "settled" })}\n`);
+  // Quiet hydration may continue in the background after its first slice.
+  readWorkRecords(agentDir);
+  await flushWorkSummaries();
   expect(readWorkRecords(agentDir)).toHaveLength(2);
   writeFileSync(
     path,
