@@ -1,5 +1,4 @@
 import { appendFileSync, existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
   IdentityError,
@@ -36,7 +35,7 @@ import { flush, flushOtlp } from "./work/delivery.ts";
 import { Store } from "./work/ledger.ts";
 import { encodeEvent, eventKind, parseJson, stringifyJson } from "./work/protocol.ts";
 import { sync } from "./work/sync.ts";
-import { cliEntry } from "./platform.ts";
+import { cliEntry, installPrefix } from "./platform.ts";
 
 declare const BUILD_VERSION: string | undefined;
 const version = typeof BUILD_VERSION === "string" ? BUILD_VERSION : "dev";
@@ -112,8 +111,7 @@ export async function run(
   delete process.env.KIMCHI_API_KEY;
   // Kimchi's runtime switch must not reach the git, gh and glab this starts.
   delete process.env.BUN_BE_BUN;
-  const prefix =
-    process.env.KIMCHI_BRIDGE_PREFIX || join(homedir(), ".local", "share", "kimchi-bridge");
+  const prefix = installPrefix();
   // Unreadable Kimchi settings mean no sign-in: local recording continues, uploads wait.
   const signIn = (): SignIn => {
     if (workspace) return { apiUrl: "" };
@@ -219,14 +217,15 @@ export async function run(
     // shells driven by agents may not wait that long, so run detached there.
     const detached = values.detached || (!values.foreground && !process.stdout.isTTY);
     if (detached) {
+      const launch = cliEntry();
       const child = Bun.spawn(
         [
-          ...cliEntry(),
+          ...launch.argv,
           "login",
           "--foreground",
           ...args.slice(1).filter((arg) => arg !== "--detached"),
         ],
-        { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true },
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore", detached: true, env: launch.env },
       );
       child.unref();
       // Give the detached sign-in a moment to record its URL for the message.
@@ -394,6 +393,7 @@ export async function run(
         .catch((error: unknown) =>
           output(`Gateway kept its direct connection: ${(error as Error).message}\n`),
         );
+    gateway.repairService();
     try {
       gateway.ensureClaudeAutoMode();
     } catch {
