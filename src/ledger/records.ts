@@ -37,6 +37,7 @@ import {
   currentLedgerWriteFence,
   ensureProjectionVersion,
   isBusyError,
+  LedgerBusyError,
   LedgerFencedError,
   type LedgerStore,
   openStore,
@@ -134,8 +135,10 @@ export interface RecordBackend {
    * on backends without a cross-process store (the in-memory double). */
   writerEpoch?(): number;
   /** Bumps the persisted writer epoch on this backend's own connection and returns the new
-   * value (store.ts, acquireWriterEpoch); absent on backends without a cross-process store. */
-  acquireWriterEpoch?(): number;
+   * value (store.ts, acquireWriterEpoch); absent on backends without a cross-process store.
+   * The wait for a busy writer is bounded by `busyMs` (default and maximum
+   * `CAPTURE_BUSY_TIMEOUT_MS`), and a writer that stays busy throws `LedgerBusyError`. */
+  acquireWriterEpoch?(busyMs?: number): number;
   /** Measured write-transaction durations of this backend's connection, for the bounded-
    * transaction budget; absent on backends that do not measure (the in-memory double). */
   txDurations?(): TxDurations;
@@ -325,9 +328,23 @@ export function assertLedgerWritable(agentDir: string): void {
  * reconciliation pass). The holder calls it once per pass it grants, outside any fenced context
  * of that agent directory, and passes the result as `PassInput.epoch`; every pass granted an
  * earlier epoch is fenced out from then on. Undefined when the backend has no cross-process
- * store (the in-memory double): there is no epoch to move, and the pass runs unfenced. */
+ * store (the in-memory double): there is no epoch to move, and the pass runs unfenced. It waits
+ * at most `CAPTURE_BUSY_TIMEOUT_MS` in total for a writer held by another process, including a
+ * cold ledger open, then throws `LedgerBusyError`; nothing was granted and no earlier epoch was
+ * fenced out, so the holder should skip that pass and grant again on its next attempt. */
 export function acquireLedgerWriterEpoch(agentDir: string): number | undefined {
-  return backendFor(agentDir).acquireWriterEpoch?.();
+  const startedAtMs = performance.now();
+  let backend: RecordBackend;
+  try {
+    // A cold process opens the ledger inside the same bounded window capture uses.
+    backend = captureBackendFor(agentDir, CAPTURE_BUSY_TIMEOUT_MS);
+  } catch (error) {
+    if (isBusyError(error)) throw new LedgerBusyError(Math.ceil(performance.now() - startedAtMs));
+    throw error;
+  }
+  if (!backend.acquireWriterEpoch) return undefined;
+  const remainingMs = CAPTURE_BUSY_TIMEOUT_MS - Math.ceil(performance.now() - startedAtMs);
+  return backend.acquireWriterEpoch(Math.max(0, remainingMs));
 }
 
 export function backendFor(agentDir: string): RecordBackend {
@@ -2206,7 +2223,21 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
   return {
     tx: runTx,
     writerEpoch: () => readWriterEpoch(db),
-    acquireWriterEpoch: () => acquireWriterEpoch(store),
+    acquireWriterEpoch: (busyMs?: number): number => {
+      const window = Math.max(
+        0,
+        Math.min(busyMs ?? CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_BUSY_TIMEOUT_MS),
+      );
+      db.exec(`PRAGMA busy_timeout=${window}`);
+      try {
+        return acquireWriterEpoch(store);
+      } catch (error) {
+        if (isBusyError(error)) throw new LedgerBusyError(window);
+        throw error;
+      } finally {
+        db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+      }
+    },
     prepareHeadPublication: (bodyBytes) => prepareHeadPublication(db, bodyBytes),
     txDurations: () => txDurations(store),
     resetTxDurations: () => resetTxDurations(store),
