@@ -456,23 +456,31 @@ async function parentDeath(
 /** The `--parent` role: start the worker and a sibling, report their pids, then serve. */
 async function parentRole(bundle: string, agentDir: string, mode: string): Promise<void> {
   const worker = spawnBundle(bundle, agentDir);
-  // Started after the worker, so the worker's pipes exist when this child is created.
-  const sibling = Bun.spawn({
-    cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
-  });
-  await handshake(worker, agentDir);
-  worker.heartbeat();
-  if (mode === "pass") {
-    worker.send({ type: "pass", id: 7, channels: { files: true }, deadlineMs: 60_000, epoch: 0 });
-    for (;;) {
-      const message = await worker.next();
-      if (message.type === "progress" && message.note === "pass-started") break;
+  let sibling: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    // Started after the worker, so the worker's pipes exist when this child is created.
+    sibling = Bun.spawn({
+      cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    await handshake(worker, agentDir);
+    worker.heartbeat();
+    if (mode === "pass") {
+      worker.send({ type: "pass", id: 7, channels: { files: true }, deadlineMs: 60_000, epoch: 0 });
+      for (;;) {
+        const message = await worker.next();
+        if (message.type === "progress" && message.note === "pass-started") break;
+      }
     }
+    process.stdout.write(`${JSON.stringify({ worker: worker.pid, sibling: sibling.pid })}\n`);
+  } catch (error) {
+    worker.kill();
+    sibling?.kill();
+    await Promise.all([worker.gone(), sibling?.exited]);
+    throw error;
   }
-  process.stdout.write(`${JSON.stringify({ worker: worker.pid, sibling: sibling.pid })}\n`);
   for (;;) {
     const message = await worker.next(600_000);
     if (message.type === "request")
