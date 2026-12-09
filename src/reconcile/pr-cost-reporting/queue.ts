@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, open, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -251,7 +251,7 @@ function applyHostConsent(state: ReportingState): void {
   }
 }
 
-function empty(): ReportingState {
+function empty(applyPreference: boolean): ReportingState {
   const state: ReportingState = {
     version: 1,
     enabled: hostPorts().telemetryConsent(),
@@ -259,7 +259,7 @@ function empty(): ReportingState {
     producerId: randomUUID(),
     entries: {},
   };
-  applyHostConsent(state);
+  if (applyPreference) applyHostConsent(state);
   return state;
 }
 
@@ -471,6 +471,7 @@ export function reportingOwnStateHash(agentDir: string): string | undefined {
 /** The validated state and, when the file exists, its text, so an unchanged update can skip the write. */
 async function loadReportingState(
   agentDir: string,
+  applyPreference = true,
 ): Promise<{ state: ReportingState; text?: string }> {
   try {
     const file = await open(reportingStatePath(agentDir), "r");
@@ -512,8 +513,8 @@ async function loadReportingState(
         ))
     )
       throw new Error("Invalid PR reporting state");
-    applyHostConsent(value);
-    if (value.followsTelemetry) value.enabled = hostPorts().telemetryConsent();
+    if (applyPreference) applyHostConsent(value);
+    if (applyPreference && value.followsTelemetry) value.enabled = hostPorts().telemetryConsent();
     hostPorts().metric({
       kind: "queueDepth",
       value: Object.values(value.entries).filter((entry) => entry.pending || entry.pendingId)
@@ -523,11 +524,83 @@ async function loadReportingState(
   } catch (error) {
     if (object(error) && error.code === "ENOENT") {
       hostPorts().metric({ kind: "queueDepth", value: 0 });
-      return { state: empty() };
+      return { state: empty(applyPreference) };
     }
     throw new Error("PR reporting state is unreadable; queued reports were not replaced", {
       cause: error,
     });
+  }
+}
+
+export type ReportingConsent = "on" | "off" | "follow-telemetry";
+
+export interface ReportingConsentSnapshot {
+  choice: ReportingConsent;
+  legacyVersion: number;
+}
+
+function readSnapshotVersion(agentDir: string): number {
+  let text: string;
+  try {
+    text = readFileSync(reportingStateVersionPath(agentDir), "utf8").trim();
+  } catch (error) {
+    if (object(error) && error.code === "ENOENT") return 0;
+    throw error;
+  }
+  const version = /^\d+$/.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new Error("Invalid PR reporting state version");
+  }
+  return version;
+}
+
+async function acquireReportingQueueLock(
+  agentDir: string,
+  create = true,
+): Promise<{
+  check: () => void;
+  release: () => Promise<void>;
+}> {
+  const directory = reportingDirectory(agentDir);
+  if (create) await mkdir(directory, { recursive: true, mode: 0o700 });
+  let compromised: Error | undefined;
+  const release = await lock(directory, {
+    retries: { retries: 20, minTimeout: 10, maxTimeout: 50 },
+    stale: 5000,
+    update: 1000,
+    onCompromised: (error) => {
+      compromised = error;
+    },
+  });
+  return {
+    check: () => {
+      if (compromised) throw compromised;
+    },
+    release: async () => {
+      if (!compromised) await release();
+    },
+  };
+}
+
+/** The raw legacy preference and sidecar revision, read without host preference or ledger fencing. */
+export async function readReportingConsentSnapshot(
+  agentDir: string,
+): Promise<ReportingConsentSnapshot> {
+  if (!existsSync(reportingStatePath(agentDir))) {
+    return { choice: "follow-telemetry", legacyVersion: readSnapshotVersion(agentDir) };
+  }
+  const { check, release } = await acquireReportingQueueLock(agentDir, false);
+  try {
+    check();
+    const { state } = await loadReportingState(agentDir, false);
+    const snapshot = {
+      choice: state.followsTelemetry ? "follow-telemetry" : state.enabled ? "on" : "off",
+      legacyVersion: readSnapshotVersion(agentDir),
+    } satisfies ReportingConsentSnapshot;
+    check();
+    return snapshot;
+  } finally {
+    await release();
   }
 }
 
@@ -538,16 +611,7 @@ async function update(
   createIfMissing = false,
 ): Promise<ReportingState> {
   const directory = reportingDirectory(agentDir);
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  let compromised: Error | undefined;
-  const release = await lock(directory, {
-    retries: { retries: 20, minTimeout: 10, maxTimeout: 50 },
-    stale: 5000,
-    update: 1000,
-    onCompromised: (error) => {
-      compromised = error;
-    },
-  });
+  const { check: checkQueueLock, release } = await acquireReportingQueueLock(agentDir);
   // Fence-aware lock acquisition: the writer epoch observed while the lock is held. Only a new
   // lease holder moves it, so every check below re-reads it and aborts this update when a
   // handover happened after the lock was acquired — a writer that slept through its own lease
@@ -558,7 +622,7 @@ async function update(
   // ledger.db) must still reach the finally below and release the queue lock it holds.
   let epoch: number | undefined;
   const check = () => {
-    if (compromised) throw compromised;
+    checkQueueLock();
     assertCurrent();
     // The ledger's write fence covers this queue's file commits too, including the paths that
     // arrive without their own assertion (an error note after a failed capture). The epoch
@@ -617,15 +681,39 @@ async function update(
     });
     return state;
   } finally {
-    if (!compromised) await release();
+    await release();
   }
 }
 
-/** An explicit choice also restarts delivery and creates a missing mirror, even when its enabled value is unchanged. */
-export function setReportingEnabled(agentDir: string, enabled: boolean): Promise<ReportingState> {
+export function setReportingConsent(
+  agentDir: string,
+  choice: ReportingConsent,
+  options: { expectedLegacyVersion?: number } = {},
+): Promise<ReportingState> {
+  const expectedLegacyVersion = options.expectedLegacyVersion;
+  let observedExpectedVersion = false;
+  const assertExpectedVersion = () => {
+    if (expectedLegacyVersion === undefined) return;
+    const current = reportingStateVersion(agentDir);
+    if (current === expectedLegacyVersion) {
+      observedExpectedVersion = true;
+      return;
+    }
+    // The sidecar is bumped by this held queue write before state.json is renamed.
+    // A newer starting version is still stale; only this update's subsequent version is valid.
+    if (!(observedExpectedVersion && current === expectedLegacyVersion + 1)) {
+      throw new Error("PR reporting legacy consent changed during synchronization");
+    }
+  };
   return update(
     agentDir,
     (state) => {
+      if (choice === "follow-telemetry") {
+        state.followsTelemetry = true;
+        state.enabled = hostPorts().telemetryConsent();
+        return;
+      }
+      const enabled = choice === "on";
       state.enabled = enabled;
       state.followsTelemetry = undefined;
       state.error = undefined;
@@ -639,9 +727,14 @@ export function setReportingEnabled(agentDir: string, enabled: boolean): Promise
       }
       if (enabled) backendFor(agentDir).putNote("agent", "legacy-snapshot-resume", randomUUID());
     },
-    () => {},
+    assertExpectedVersion,
     true,
   );
+}
+
+/** An explicit choice also restarts delivery and creates a missing mirror, even when its enabled value is unchanged. */
+export function setReportingEnabled(agentDir: string, enabled: boolean): Promise<ReportingState> {
+  return setReportingConsent(agentDir, enabled ? "on" : "off");
 }
 
 /** Claim the installation notice under the queue lock so concurrent sessions show it once. */

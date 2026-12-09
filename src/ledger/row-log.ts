@@ -82,12 +82,25 @@ export interface WorkHead {
   latest: WorkLatest;
   /** PR links of every commit row, merged. */
   pullRequests: Record<string, unknown>[];
-  /** True when the stored head is a REDUCED publication: the merged body exceeded the
-   *  publication budget, so `pullRequests` keeps only the newest links that fit and the full
-   *  set stays rebuildable from the authority's commit rows. An additive field — an older
-   *  release reading this head simply ignores it, exactly as this reader ignores fields it
-   *  does not know. */
+  /** True when this is a reduced in-memory projection. Its `pullRequests` contains only the
+   *  retained links; `readStoredWorkHead` restores this array from persisted bodies. Authority
+   *  commit rows always retain the complete set. */
   truncated?: true;
+}
+
+type StoredWorkHead = Omit<WorkHead, "pullRequests"> & {
+  /** Deliberately null in reduced bodies: pre-reduction readers must reject the partial head
+   *  instead of interpreting its retained subset as the complete connectivity index. */
+  pullRequests: WorkHead["pullRequests"] | null;
+  reducedPullRequests?: WorkHead["pullRequests"];
+};
+
+/** Read current and pre-reduction bodies without exposing partial links as complete to new consumers. */
+export function readStoredWorkHead(body: string): WorkHead {
+  const stored = JSON.parse(body) as StoredWorkHead;
+  if (stored.truncated && stored.pullRequests === null)
+    return { ...stored, pullRequests: stored.reducedPullRequests ?? [] };
+  return { ...stored, pullRequests: stored.pullRequests ?? [] };
 }
 
 /** Every row of a work, as folding its logs returns them. */

@@ -64,11 +64,23 @@ export {
 export { reconcileReporting, deliverEvents, deliverSnapshots } from "./pr-cost-reporting/worker.js";
 export { buildEvents } from "./pr-cost-reporting/events.js";
 export { USAGE_SCHEMAS } from "./pr-cost-reporting/native.js";
+export { machineFingerprint } from "./pr-cost-reporting/machine.js";
 export {
+  acknowledgeFrozenSnapshot,
   dueLimitNotices,
+  freezeSnapshots,
   inUploadWindow,
+  pendingFrozenSnapshots,
+  readPendingBody,
+  readReportingConsentSnapshot,
+  reportingDirectory,
+  reportingProducer,
+  reportingStatePath,
   readReportingState,
+  setReportingConsent,
   setReportingEnabled,
+  type ReportingConsent,
+  type ReportingConsentSnapshot,
   takeLimitNotices,
   takeReportingNotice,
   type LimitNotices,
@@ -80,9 +92,16 @@ export { queueSnapshots } from "./pr-cost-reporting/queue.js";
 export {
   calculatePullRequestCosts,
   calculatePullRequestCostsAsync,
+  totalRequestCosts,
+  type CostTotal,
+  type RequestCostAllocation,
 } from "./work-attribution/costs.js";
-export type { ReportingRepository } from "./pr-cost-reporting/snapshot.js";
-export { accountKey, buildSnapshots } from "./pr-cost-reporting/snapshot.js";
+export type {
+  ReportingRepository,
+  RepositorySnapshot,
+  WireSnapshot,
+} from "./pr-cost-reporting/snapshot.js";
+export { accountKey, buildSnapshots, validateSnapshot } from "./pr-cost-reporting/snapshot.js";
 export {
   captureBillingSource,
   requestTagSelector,
@@ -122,6 +141,7 @@ export {
   captureWorkAccount,
   captureWorkScope,
   isWorkAccount,
+  isWorkScope,
   readWorkScope,
   sameWorkAccount,
   sameWorkScope,

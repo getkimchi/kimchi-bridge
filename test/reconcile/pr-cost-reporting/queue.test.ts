@@ -88,11 +88,13 @@ const {
   pendingFrozenSnapshots,
   queueSnapshots,
   readPendingBody,
+  readReportingConsentSnapshot,
   readReportingState,
   readReportingStateFresh,
   reportingOwnWrites,
   reportingProducer,
   runWithReportingOwnWrites,
+  setReportingConsent,
   setReportingEnabled,
   takeLimitNotices,
   takeReportingNotice,
@@ -2004,5 +2006,87 @@ describe("queue lock lifecycle", () => {
     await files.mkdir(join(directory, "pr-cost-reporting", "ledger.db"));
     await expect(setReportingEnabled(directory, true)).rejects.toThrow();
     expect(existsSync(join(directory, "pr-cost-reporting.lock"))).toBe(false);
+  });
+});
+
+describe("consent snapshots and versioned writes", () => {
+  it("reads the raw legacy preference, not the host projection", async () => {
+    await setReportingEnabled(directory, true);
+    setDefaultHostPorts({ ...queueHost, reportingConsent: () => "off" });
+    const raw = await readReportingConsentSnapshot(directory);
+    expect(raw).toEqual({ choice: "on", legacyVersion: 1 });
+    expect((await readReportingState(directory)).enabled).toBe(false);
+  });
+
+  it("uses inherited behavior and version zero for a missing queue and sidecar", async () => {
+    await expect(readReportingConsentSnapshot(directory)).resolves.toEqual({
+      choice: "follow-telemetry",
+      legacyVersion: 0,
+    });
+    expect(existsSync(join(directory, "pr-cost-reporting", "state.json"))).toBe(false);
+    expect(existsSync(join(directory, "pr-cost-reporting"))).toBe(false);
+  });
+
+  it("reads consent even when the ledger is corrupt", async () => {
+    await setReportingEnabled(directory, true);
+    await writeFile(join(directory, "pr-cost-reporting", "ledger.db"), "not a sqlite ledger");
+    await expect(readReportingConsentSnapshot(directory)).resolves.toEqual({
+      choice: "on",
+      legacyVersion: 1,
+    });
+  });
+
+  it("rejects malformed version sidecars and unreadable queue state", async () => {
+    await setReportingEnabled(directory, true);
+    await writeFile(join(directory, "pr-cost-reporting", "state.version"), "not-a-number");
+    await expect(readReportingConsentSnapshot(directory)).rejects.toThrow("state version");
+    await writeFile(join(directory, "pr-cost-reporting", "state.json"), "{broken");
+    await expect(readReportingConsentSnapshot(directory)).rejects.toThrow("unreadable");
+  });
+
+  it("waits for the queue lock before taking a snapshot", async () => {
+    await setReportingEnabled(directory, true);
+    const { lock } = await import("proper-lockfile");
+    const directoryPath = join(directory, "pr-cost-reporting");
+    const release = await lock(directoryPath);
+    let settled = false;
+    const pending = readReportingConsentSnapshot(directory).then((value) => {
+      settled = true;
+      return value;
+    });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+    } finally {
+      await release();
+    }
+    await expect(pending).resolves.toEqual({ choice: "on", legacyVersion: 1 });
+  });
+
+  it("writes inherited telemetry without dropping pending history or producer identity", async () => {
+    await setReportingEnabled(directory, true);
+    await queueSnapshots(directory, [snapshot([requestId])]);
+    const before = await readReportingState(directory);
+    expect(Object.keys(before.entries).length).toBeGreaterThan(0);
+    const { legacyVersion } = await readReportingConsentSnapshot(directory);
+    const state = await setReportingConsent(directory, "follow-telemetry", {
+      expectedLegacyVersion: legacyVersion,
+    });
+    expect(state.followsTelemetry).toBe(true);
+    expect(state.enabled).toBe(true);
+    expect(state.producerId).toBe(before.producerId);
+    expect(state.entries).toEqual(before.entries);
+  });
+
+  it("rejects a stale expected version without overwriting the newer mirror choice", async () => {
+    await setReportingEnabled(directory, true);
+    const stale = await readReportingConsentSnapshot(directory);
+    await setReportingEnabled(directory, false);
+    await expect(
+      setReportingConsent(directory, "on", { expectedLegacyVersion: stale.legacyVersion }),
+    ).rejects.toThrow("changed");
+    const after = await readReportingConsentSnapshot(directory);
+    expect(after.choice).toBe("off");
+    expect(after.legacyVersion).toBeGreaterThan(stale.legacyVersion);
   });
 });

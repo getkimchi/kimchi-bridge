@@ -23,6 +23,7 @@ import {
   commitPullRequests,
   type LogName,
   observeLatest,
+  readStoredWorkHead,
   ROW_KEYS,
   type Row,
   summaryLatest,
@@ -1176,8 +1177,9 @@ const FOLD_TX_MAX_BYTES = 2 * 1024 * 1024;
  *  (the publication transaction only writes), and a merged body above HEAD_PUBLISH_MAX_BYTES
  *  is REDUCED rather than deferred — the newest links up to the bound with an explicit
  *  `truncated` marker, so the work keeps a readable head instead of a permanent headless
- *  state (data safety outranks the transaction ceiling). The `truncated` field is additive:
- *  an older release parsing the body simply ignores it. */
+ *  state (data safety outranks the transaction ceiling). Reduced persisted bodies retain
+ *  links in `reducedPullRequests` and make the legacy `pullRequests` field null, so a
+ *  pre-reduction reader rejects the partial projection instead of reporting from it. */
 function headForPublication(head: WorkHead): { head: WorkHead; body: string } {
   const whole = JSON.stringify(head);
   if (Buffer.byteLength(whole) <= HEAD_PUBLISH_MAX_BYTES) return { head, body: whole };
@@ -1196,21 +1198,29 @@ function headForPublication(head: WorkHead): { head: WorkHead; body: string } {
         (Number.isFinite(b.at) ? b.at : 0) - (Number.isFinite(a.at) ? a.at : 0) ||
         a.index - b.index,
     );
-  const base = JSON.stringify({ ...head, truncated: true, pullRequests: [] });
+  const base = JSON.stringify({
+    ...head,
+    truncated: true,
+    pullRequests: null,
+    reducedPullRequests: [],
+  });
   // The base carries every other field; the budget is what remains for the links themselves
   // (the separators and the marker's few bytes stay inside the slack).
   const budget = REDUCED_PUBLICATION_MAX_BYTES - Buffer.byteLength(base) - 64;
   const taken: number[] = [];
   let bytes = 0;
   for (const item of ranked) {
-    if (bytes + item.bytes > budget) continue;
+    if (bytes + 2 * (item.bytes + 1) > budget) continue;
     taken.push(item.index);
-    bytes += item.bytes + 1;
+    // Both the legacy rejection field's replacement and the retained array carry these links.
+    bytes += 2 * (item.bytes + 1);
   }
   for (;;) {
     const kept = [...taken].sort((a, b) => a - b).map((index) => head.pullRequests[index]);
     const reduced: WorkHead = { ...head, truncated: true, pullRequests: kept };
-    const body = JSON.stringify(reduced);
+    // Old consumers cannot treat a retained subset as the complete PR connectivity index.
+    // Current readers restore reducedPullRequests through readStoredWorkHead.
+    const body = JSON.stringify({ ...reduced, pullRequests: null, reducedPullRequests: kept });
     // The accounting above is exact up to the slack, so this normally publishes on the first
     // pass; a body still over the bound drops the oldest taken link and reserializes, and a
     // base that is itself over the bound (structurally impossible — logs and latest are
@@ -1665,35 +1675,44 @@ function projectionRows(
   backend: RecordBackend,
   head: WorkHead,
   onSet?: (collection: Collection, row: Row) => void,
-  write: (log: LogName, key: string, row: Row, pos: number) => void = (log, key, row, pos) =>
-    backend.putRow(head.workId, log, key, row, pos),
+  plan?: (log: LogName, key: string, row: Row, pos: number) => void,
 ): SummaryRows {
   const { workId, logs } = head;
   /** Stored size of each row this fold has seen; undefined while the key is new. */
   const sizes = new Map<string, number | undefined>();
+  /** The serialized rows a planned fold has queued and not written: the store cannot show them
+   *  yet, so a later record of the same batch that merges onto the same row reads its row here.
+   *  A fold that writes directly needs none; the store already returns what it wrote. */
+  const queued = plan ? new Map<string, string>() : undefined;
   const get = (log: LogName, key: string) => {
-    const row = backend.getRow(workId, log, key);
-    sizes.set(`${log}\u0000${key}`, row && Buffer.byteLength(JSON.stringify(row)));
+    const id = `${log}\u0000${key}`;
+    const body = queued?.get(id);
+    // Parsed afresh on every read: the merge edits the row it is handed, as it does a stored one.
+    const row = body === undefined ? backend.getRow(workId, log, key) : (JSON.parse(body) as Row);
+    sizes.set(id, row && Buffer.byteLength(body ?? JSON.stringify(row)));
     return row;
   };
   const put = (log: LogName, key: string, row: Row) => {
     const id = `${log}\u0000${key}`;
     if (!sizes.has(id)) get(log, key);
     const previous = sizes.get(id);
-    const bytes = Buffer.byteLength(JSON.stringify(row));
+    const body = JSON.stringify(row);
+    const bytes = Buffer.byteLength(body);
     logs[log] ??= { generation: 1, bytes: 0, rows: 0 };
     const meta = logs[log];
     if (previous === undefined) {
       meta.rows++;
       meta.bytes += bytes + 1;
     } else meta.bytes += bytes - previous;
-    write(log, key, row, meta.rows);
+    if (plan) plan(log, key, row, meta.rows);
+    else backend.putRow(workId, log, key, row, meta.rows);
+    queued?.set(id, body);
     sizes.set(id, bytes);
   };
   const sessions = {
     add(sessionId: string) {
       const key = ROW_KEYS.sessions({ sessionId });
-      // A repeated session in one planned batch is already queued, though not visible to get().
+      // A repeated session in one batch was already added by this fold.
       if (!sizes.has(`sessions\u0000${key}`)) put("sessions", key, { sessionId });
     },
   };
@@ -1750,13 +1769,40 @@ export function seedProjectionRows(agentDir: string, view: WorkSummaryView): voi
   });
 }
 
-/** Timeout-free capture/read of one session's records, used by `getWorkId` identity resolution. */
+/** When a stored record says it was recorded; undefined when it carries no usable time. */
+function storedRecordedAt(row: StoredRecord): number | undefined {
+  try {
+    const recordedAt = (JSON.parse(row.body) as { recordedAt?: unknown }).recordedAt;
+    const time = typeof recordedAt === "string" ? Date.parse(recordedAt) : Number.NaN;
+    return Number.isFinite(time) ? time : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Timeout-free capture/read of one session's records, used by `getWorkId` identity resolution.
+ *  The session's work is its last `work` record in stored order, with one exception: stored
+ *  order is capture order only among direct captures, and file order only among imported
+ *  records. A record the importer delivers late (a capture parked in the spool while another
+ *  process held the writer, or a legacy journal line) is stored behind captures the session
+ *  made after it, so an imported record that was recorded before the direct capture it would
+ *  displace does not displace it. Records without a usable time keep stored order. */
 export function ledgerSessionInfo(
   agentDir: string,
   sessionId: string,
 ): { work: WorkRecord | undefined; recordCount: number } {
   const rows = backendFor(agentDir).readRecords({ sessionId });
-  const last = rows.filter((row) => row.type === "work").at(-1);
+  let last: StoredRecord | undefined;
+  for (const row of rows) {
+    if (row.type !== "work") continue;
+    // sourceOffset is the importer's position in its source file; a direct capture has none.
+    if (last && last.sourceOffset === null && row.sourceOffset !== null) {
+      const captured = storedRecordedAt(last);
+      const imported = storedRecordedAt(row);
+      if (captured !== undefined && imported !== undefined && imported < captured) continue;
+    }
+    last = row;
+  }
   return {
     work: last ? (JSON.parse(last.body) as WorkRecord) : undefined,
     recordCount: rows.length,
@@ -1855,7 +1901,9 @@ export function outboxClaimsSql(entityPlaceholders: readonly string[], paged: bo
 }
 
 /** Cursor lookup keeps raw and realpath aliases interchangeable on the pinned journal tree.
- *  A removed path keeps its literal identity rather than losing the row to realpath failure. */
+ *  A removed path keeps its literal identity rather than losing the row to realpath failure.
+ *  The importer stores every cursor under this path; a lookup that finds none there falls back
+ *  to the literal spelling, where an earlier release may have stored it. */
 export function journalCursorLookupPath(path: string): string {
   try {
     return pinAgentDir(path);
@@ -2240,10 +2288,10 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
     deleteProjectionRows: (workId, limit) => deleteRowsPage.run(workId, limit).changes,
     getHead: (workId) => {
       const found = getHead.get(workId);
-      return found ? (JSON.parse(found.body) as WorkHead) : undefined;
+      return found ? readStoredWorkHead(found.body) : undefined;
     },
     putHead: (head, body) => putHead.run(head.workId, body ?? JSON.stringify(head), Date.now()),
-    allHeads: () => allHeads.all().map((row) => JSON.parse(row.body) as WorkHead),
+    allHeads: () => allHeads.all().map((row) => readStoredWorkHead(row.body)),
     readRecords: (opts, checkBudget) => {
       checkBudget?.();
       // An index narrows the read; any other option filters its rows.
@@ -2314,7 +2362,8 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
     },
     diagnostic: (code) => runMutation(() => bumpDiagnostic.run(code, Date.now())),
     dataVersion: () => (dataVersionStmt.get()?.data_version ?? 0) + ownCommits,
-    getJournalCursor: (path) => getCursor.get(journalCursorLookupPath(path)) ?? undefined,
+    getJournalCursor: (path) =>
+      getCursor.get(journalCursorLookupPath(path)) ?? getCursor.get(path) ?? undefined,
     putJournalCursor: (cursor) =>
       runMutation(() =>
         putCursor.run(
