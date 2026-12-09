@@ -139,6 +139,8 @@ export function helloRefusal(
 }
 
 function main(): void {
+  // Kimchi's runtime switch must not reach the git, gh and glab this starts.
+  delete process.env.BUN_BE_BUN;
   const build = resolveWorkerBuild();
   const agentDir = inheritedAgentDir();
   const events: TransportEvent[] = [];
