@@ -705,7 +705,11 @@ function blockingCaptureCommit(commit: () => void): void {
  * hand a fenced-out pass's record to the new holder's next spool import. The fence check throws
  * (the epoch moved, or the writable hook refused), which fails the capture like a fenced
  * transaction would. Without an open backend the epoch cannot be read inside the capture
- * window; the record then takes the blocking commit, whose transaction carries the fence. */
+ * window; the record then takes the blocking commit, whose transaction carries the fence.
+ * The fence check and the spool append are two steps with no lock between them, so a new holder
+ * can be granted the epoch in between and import that record. The record is a real capture made
+ * before the handover, so the result is the same as if its transaction had committed a moment
+ * earlier. */
 function captureMaySpool(agentDir: string): boolean {
   const fence = currentLedgerWriteFence();
   if (!fence || fence.agentDir !== agentDir) return true;
