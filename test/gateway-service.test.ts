@@ -204,9 +204,10 @@ function xmlUnescape(value: string): string {
 
 function programArguments(plist: string): string[] {
   const block = plist.split("<key>ProgramArguments</key>")[1]!.split("</array>")[0]!;
-  return [...block.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((match) =>
-    xmlUnescape(match[1]!),
-  );
+  return block
+    .split("<string>")
+    .slice(1)
+    .map((part) => xmlUnescape(part.split("</string>")[0]!));
 }
 
 function serviceCalls(): string[] {
