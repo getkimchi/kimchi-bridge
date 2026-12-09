@@ -22,7 +22,7 @@ import {
 } from "../src/work/git.ts";
 import { noteSideCall, recordTag, sideCalls } from "../src/request-tags.ts";
 import { Store } from "../src/work/ledger.ts";
-import { parseJson, stableId, str } from "../src/work/protocol.ts";
+import { parseJson, stableId, str, type IssueKeyParserSource } from "../src/work/protocol.ts";
 import {
   claudeUsage,
   openAiUsage,
@@ -353,6 +353,272 @@ test("GitHub PRs carry Kimchi's lowercase repository path; GitLab keeps its case
   ]);
 });
 
+function githubPrFixture(title: string, branch?: string): string {
+  return JSON.stringify({
+    id: 11,
+    number: 34,
+    html_url: "https://github.com/target/repo/pull/34",
+    state: "open",
+    title,
+    ...(branch === undefined ? {} : { head: { ref: branch } }),
+    base: { repo: { id: 12, full_name: "target/repo" } },
+  });
+}
+
+test("branch issue keys accept uniform ASCII letter case and normalize prefixes", () => {
+  for (const [branch, key] of [
+    ["feature/lin-123", "LIN-123"],
+    ["feature/LIN-123", "LIN-123"],
+  ]) {
+    expect(issueKeys(branch, "branch")).toEqual([{ key, source: "branch" }]);
+  }
+
+  const source = { provider: "github", host: "github.com", id: "name:fixture" };
+  const raw = parseJson(githubPrFixture("t", "feature/lin-123"));
+  const [, pr] = pullRequest(source, raw);
+  expect(pr.issueKeys).toEqual([{ key: "LIN-123", source: "branch" }]);
+});
+
+test("PR branch keys take priority when title keys fill the reporting limit", () => {
+  const titleKeys = Array.from({ length: 20 }, (_, i) => `ABC-${i + 1}`);
+  const raw = parseJson(githubPrFixture(titleKeys.join(" "), "feature/lin-123"));
+  const [, pr] = pullRequest({ provider: "github", host: "github.com", id: "name:x" }, raw);
+  expect(pr.issueKeys).toEqual([
+    { key: "LIN-123", source: "branch" },
+    ...titleKeys.slice(0, 19).map((key) => ({ key, source: "title" })),
+  ]);
+
+  const duplicate = parseJson(githubPrFixture("LIN-123 fix", "feature/lin-123"));
+  const [, duplicatePr] = pullRequest(
+    { provider: "github", host: "github.com", id: "name:x" },
+    duplicate,
+  );
+  expect(duplicatePr.issueKeys).toEqual([{ key: "LIN-123", source: "title" }]);
+});
+
+test("malformed branch issue keys remain ignored", () => {
+  for (const branch of [
+    "feature/_lin-123",
+    "feature/123lin-123",
+    "feature/lin-",
+    "feature/lin-123abc",
+    "feature/lin-123_",
+    "feature/Eng-123",
+    "feature/ABc-123",
+    "feature/eNG-123",
+    `feature/${"l".repeat(256)}-123`,
+    "feature/lin-123456789012345678901",
+  ]) {
+    expect(issueKeys(branch, "branch")).toEqual([]);
+  }
+});
+
+test("non-branch issue key extraction remains uppercase-only", () => {
+  for (const source of ["title", "work"] as const) {
+    expect(issueKeys("feature/lin-123", source)).toEqual([]);
+    expect(issueKeys("feature/LiNeAr-456", source)).toEqual([]);
+    expect(issueKeys("feature/LIN-123", source)).toEqual([{ key: "LIN-123", source }]);
+  }
+});
+
+function conformanceKeys(input: string, source: IssueKeyParserSource): string[] {
+  if (source === "work") {
+    const { root, store, r } = fixture();
+    r.record({
+      stage: "UserPromptSubmit",
+      event: { session_id: "s", turn_id: "t", cwd: root, prompt: `New work: ${input}` },
+    });
+    const keys = latest(store, "work").work.issueKeys ?? [];
+    return keys.map(({ key }: { key: string }) => key);
+  }
+  const raw = parseJson(
+    githubPrFixture(source === "branch" ? "t" : input, source === "branch" ? input : undefined),
+  );
+  const [, pr] = pullRequest({ provider: "github", host: "github.com", id: "name:x" }, raw);
+  return (pr.issueKeys ?? []).map(({ key }) => key);
+}
+
+const P = (n: number) => `A${"B".repeat(n - 1)}`;
+
+type IssueKeyPersistenceSurface = "work" | "pull-request";
+
+function persistedIssueKeyCase(
+  branch: string,
+  surface: IssueKeyPersistenceSurface,
+  workTitle = branch,
+) {
+  const { root, store, r, scope } = fixture();
+  if (surface === "work") {
+    r.record({
+      stage: "UserPromptSubmit",
+      event: { session_id: "s", turn_id: "t", cwd: root, prompt: `New work: ${workTitle}` },
+    });
+    return latest(store, "work").work;
+  }
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "gh"),
+    '#!/bin/sh\ncase "$*" in\n *repos/fork/repo/commits/*) /bin/cat "$SCM_FIXTURE_ROOT/pulls.json" ;;\n *repos/fork/repo) /bin/cat "$SCM_FIXTURE_ROOT/repo.json" ;;\n *) exit 1 ;;\nesac\n',
+    { mode: 0o700 },
+  );
+  const priorPath = process.env.PATH,
+    priorFixture = process.env.SCM_FIXTURE_ROOT;
+  process.env.PATH = `${bin}:${priorPath}`;
+  process.env.SCM_FIXTURE_ROOT = root;
+  cleanups.push(() => {
+    process.env.PATH = priorPath;
+    if (priorFixture === undefined) delete process.env.SCM_FIXTURE_ROOT;
+    else process.env.SCM_FIXTURE_ROOT = priorFixture;
+  });
+  writeFileSync(
+    join(root, "repo.json"),
+    JSON.stringify({ id: 55, full_name: "fork/repo", html_url: "https://github.com/fork/repo" }),
+  );
+  scope.Repository = {
+    provider: "github",
+    host: "github.com",
+    id: "name:provisional",
+    name: "fork/repo",
+  };
+  writeFileSync(join(root, "pulls.json"), `[${githubPrFixture("t", branch)}]`);
+  const sha = "a".repeat(40);
+  saveMeta(r, `tracked-commit:${stableId(scope.Repo, sha)}`, {
+    Scope: scope,
+    Source: r.source,
+    SHA: sha,
+    CreatedAt: new Date().toISOString(),
+  });
+  reconcileGit(r);
+  return latest(store, "pull_request").pullRequest;
+}
+
+const twentyFiveKeys = Array.from({ length: 25 }, (_, i) => `ABC-${i + 1}`);
+
+test("duplicate issue keys do not consume the twenty-key cap", () => {
+  const input = `ABC-1 ABC-1 ABC-1 ${twentyFiveKeys.join(" ")}`;
+  for (const source of ["branch", "title", "work"] as const)
+    expect(conformanceKeys(input, source)).toEqual(twentyFiveKeys.slice(0, 20));
+});
+
+test("wire-excluded underscore and over-32-character keys consume cap slots without being emitted", () => {
+  for (const source of ["branch", "title", "work"] as const) {
+    const excluded =
+      source === "branch"
+        ? ["my_proj2-10", `${P(33).toLowerCase()}-1`]
+        : ["MY_PROJ2-10", `${P(33)}-1`];
+    for (const key of excluded) {
+      expect(conformanceKeys(`${key} ${twentyFiveKeys.join(" ")}`, source)).toEqual(
+        twentyFiveKeys.slice(0, 19),
+      );
+    }
+  }
+});
+
+test("sixteen-digit issue keys persist in work and pull-request events", () => {
+  const input = `ABC-${"9".repeat(16)}`;
+  for (const surface of ["work", "pull-request"] as const) {
+    const body = persistedIssueKeyCase(input, surface);
+    expect(body.title).toBe(surface === "work" ? input : "t");
+    expect(body.issueKeys).toEqual([
+      { key: input, source: surface === "work" ? "work" : "branch" },
+    ]);
+  }
+});
+
+test("wire-excluded underscore and 255-character keys keep their work and pull-request events without keys", () => {
+  const prefix255 = P(255);
+  for (const [id, input, workTitle] of [
+    ["underscore project", "my_proj2-10", "MY_PROJ2-10"],
+    ["255-character project", `${prefix255}-1`, `${prefix255}-1`],
+  ]) {
+    for (const surface of ["work", "pull-request"] as const) {
+      const body = persistedIssueKeyCase(input, surface, workTitle);
+      expect([id, surface, body.title, body.issueKeys ?? []]).toEqual([
+        id,
+        surface,
+        surface === "work" ? workTitle : "t",
+        [],
+      ]);
+    }
+  }
+});
+
+test("issue keys are found in branches, titles and work titles", () => {
+  const number16 = "9".repeat(16),
+    cases: [string, string, IssueKeyParserSource, string[]][] = [
+      ["lowercase branch key is uppercased", "feat/eng-123-x", "branch", ["ENG-123"]],
+      ["uppercase key before a slug", "feature/ENG-123-add-jira", "branch", ["ENG-123"]],
+      ["keys across path segments", "release/ABC-12/DEF-3", "branch", ["ABC-12", "DEF-3"]],
+      ["uppercase title key", "ENG-123: fix login", "title", ["ENG-123"]],
+      ["uppercase work-title key", "ENG-123: fix login", "work", ["ENG-123"]],
+      ["key after a nonnumeric word", "AB-CD-1", "branch", ["CD-1"]],
+      ["adjacent keys", "ABC-1-ABC-2", "branch", ["ABC-1", "ABC-2"]],
+      ["sixteen-digit issue number", `ABC-${number16}`, "branch", [`ABC-${number16}`]],
+      ["non-ASCII separators", "éeng-12é", "branch", ["ENG-12"]],
+      [
+        "lowercase and uppercase duplicates",
+        "feature/abc-123/ABC-123/abc-123",
+        "branch",
+        ["ABC-123"],
+      ],
+      [
+        "twenty-key cap in a branch",
+        twentyFiveKeys.join(" "),
+        "branch",
+        twentyFiveKeys.slice(0, 20),
+      ],
+      ["twenty-key cap in a title", twentyFiveKeys.join(" "), "title", twentyFiveKeys.slice(0, 20)],
+      [
+        "twenty-key cap in a work title",
+        twentyFiveKeys.join(" "),
+        "work",
+        twentyFiveKeys.slice(0, 20),
+      ],
+      [
+        "title duplicates keep first appearance",
+        "WID-1 then WID-1, WID-2 and WID-3",
+        "title",
+        ["WID-1", "WID-2", "WID-3"],
+      ],
+      [
+        "work-title duplicates keep first appearance",
+        "WID-2 WID-1 WID-2 WID-1",
+        "work",
+        ["WID-2", "WID-1"],
+      ],
+    ];
+  for (const [id, input, source, expected] of cases)
+    expect([id, conformanceKeys(input, source)]).toEqual([id, expected]);
+});
+
+test("invalid or mixed-case issue keys are rejected in branches, titles and work titles", () => {
+  // Underscore and over-32-character projects are valid keys but are not emitted: the wire
+  // validator forbids them, so emitting one would reject the whole event.
+  const cases: [string, string, IssueKeyParserSource][] = [
+    ["lowercase title key", "eng-123", "title"],
+    ["lowercase work-title key", "eng-123", "work"],
+    ["one-character project", "feat/a-123-x", "branch"],
+    ["branch key followed by a letter", "ENG-123abc", "branch"],
+    ["title key followed by a letter", "ENG-123abc", "title"],
+    ["underscore project (wire-excluded)", "my_proj2-10", "branch"],
+    ["key starting after a letter", "xENG-123", "branch"],
+    ["key after an underscore", "_ENG-123", "branch"],
+    ["key followed by an underscore", "ENG-123_fix", "branch"],
+    ["zero issue number", "ABC-0", "branch"],
+    ["leading-zero issue number", "ABC-012", "branch"],
+    ["seventeen-digit issue number", `ABC-${"9".repeat(17)}`, "branch"],
+    ["255-character project (wire-excluded)", `${P(255)}-1`, "branch"],
+    ["256-character project", `${P(256)}-1`, "branch"],
+    ["no issue number", "main", "branch"],
+    ["capitalized project", "Eng-123", "branch"],
+    ["trailing uppercase letter", "ABc-123", "branch"],
+    ["uppercase inside lowercase project", "eNG-123", "branch"],
+  ];
+  for (const [id, input, source] of cases)
+    expect([id, conformanceKeys(input, source)]).toEqual([id, []]);
+});
+
 test("SCM IDs remain exact, target repository owns fork PRs and credentials stay host-bound", () => {
   const source = { provider: "github", host: "github.com", name: "fork/repo", id: "name:fixture" };
   const raw = parseJson(
@@ -378,7 +644,7 @@ test("SCM IDs remain exact, target repository owns fork PRs and credentials stay
     expect(issueKeys(text, "title")).toEqual([{ key: "ABC-123", source: "title" }]);
   for (const text of ["_ABC-123", "ABC-123_", "ABC-123abc", "123ABC-1"])
     expect(issueKeys(text, "title")).toEqual([]);
-  expect(issueKeys("A-1", "title")).toEqual([{ key: "A-1", source: "title" }]);
+  expect(issueKeys("A-1", "title")).toEqual([]);
 });
 
 test.if(process.platform === "darwin")(

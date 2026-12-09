@@ -8,8 +8,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -21,7 +23,14 @@ import type { Config } from "./settings.ts";
 import { stateRoot } from "./settings.ts";
 import type { SignIn } from "./kimchi.ts";
 import { baseUrl, kimchiSignIn } from "./kimchi.ts";
-import { cliEntry, lockSync, writeFileAtomic } from "./platform.ts";
+import {
+  type CliEntry,
+  cliEntry,
+  installPrefix,
+  lockSync,
+  within,
+  writeFileAtomic,
+} from "./platform.ts";
 import {
   bearerToken,
   endpointsForCredential,
@@ -858,77 +867,227 @@ function serviceEnvOff(): boolean {
   return value === "0" || value === "false" || value === "no" || value === "off";
 }
 
-function launchAgentPath(): string {
-  return join(homeDir(), "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
+function launchAgentPath(home = homeDir()): string {
+  return join(home, "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
 }
-function systemdUnitPath(): string {
-  return join(homeDir(), ".config", "systemd", "user", "kimchi-bridge-gateway.service");
+function systemdUnitPath(home = homeDir()): string {
+  return join(home, ".config", "systemd", "user", "kimchi-bridge-gateway.service");
+}
+function serviceReloadPendingPath(): string {
+  return join(dirname(gatewayStatePath()), "gateway-service.reload-pending");
 }
 
-function installService(entry: string[]): "launchd" | "systemd" | null {
-  if (serviceEnvOff()) return null;
-  if (process.platform === "darwin") {
-    try {
-      const plist = `<?xml version="1.0" encoding="UTF-8"?>
+/** The service's command: the prefix's stable links for an installed release, so an update needs no rewrite. */
+export function serviceEntry(): CliEntry {
+  const prefix = installPrefix();
+  const entry = process.argv[1];
+  const runtime = join(prefix, "runtime");
+  const current = join(prefix, "current.mjs");
+  const releases = join(prefix, "releases");
+  // The runtime reports its entry with links resolved, so a prefix reached through a link is compared resolved too.
+  let resolved = releases;
+  try {
+    resolved = realpathSync(releases);
+  } catch {
+    /* no releases folder */
+  }
+  if (
+    entry &&
+    (within(releases, entry) || within(resolved, entry)) &&
+    existsSync(runtime) &&
+    existsSync(current)
+  )
+    return cliEntry({ entry: current, execPath: runtime });
+  return cliEntry();
+}
+
+function xmlEscape(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+function systemdQuote(value: string): string {
+  const escaped = value
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\n", "\\n")
+    .replaceAll("\r", "\\r")
+    .replaceAll("\t", "\\t")
+    .replaceAll('"', '\\"')
+    .replaceAll("%", "%%")
+    // In a replacement string "$$" stands for one "$", so doubling takes four.
+    .replaceAll("$", "$$$$");
+  return `"${escaped}"`;
+}
+
+/** Renders the managed service definition without reading or writing the machine. */
+export function serviceDefinition(input: {
+  platform: "darwin" | "linux";
+  argv: string[];
+  home: string;
+  logPath: string;
+}): { path: string; content: string } {
+  if (input.platform === "darwin") {
+    return {
+      path: launchAgentPath(input.home),
+      content: `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>${SERVICE_LABEL}</string>
+  <key>Label</key><string>${xmlEscape(SERVICE_LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-${entry.map((part) => `    <string>${part}</string>`).join("\n")}
-    <string>gateway</string>
-    <string>run</string>
+${input.argv.map((part) => `    <string>${xmlEscape(part)}</string>`).join("\n")}
   </array>
-  <key>WorkingDirectory</key><string>${homeDir()}</string>
+  <key>WorkingDirectory</key><string>${xmlEscape(input.home)}</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${gatewayLogPath()}</string>
-  <key>StandardErrorPath</key><string>${gatewayLogPath()}</string>
+  <key>StandardOutPath</key><string>${xmlEscape(input.logPath)}</string>
+  <key>StandardErrorPath</key><string>${xmlEscape(input.logPath)}</string>
 </dict>
 </plist>
-`;
-      const path = launchAgentPath();
-      writeFileAtomic(path, plist, 0o644);
+`,
+    };
+  }
+  return {
+    path: systemdUnitPath(input.home),
+    content: `[Unit]
+Description=Kimchi bridge LLM gateway proxy
+
+[Service]
+ExecStart=${input.argv.map((part) => systemdQuote(part)).join(" ")}
+Restart=always
+RestartSec=10
+Environment="KIMCHI_BRIDGE_RUN_AS_SERVICE=1"
+
+[Install]
+WantedBy=default.target
+`,
+  };
+}
+
+interface ServiceProcessResult {
+  status?: number | null;
+  error?: Error;
+}
+
+type ServiceProcess = (command: string, args: string[]) => ServiceProcessResult;
+
+export interface InstallServiceOptions {
+  platform?: NodeJS.Platform;
+  run?: ServiceProcess;
+  sleep?: (ms: number) => void;
+}
+
+function serviceLoaded(platform: "darwin" | "linux", run: ServiceProcess): boolean {
+  if (platform === "darwin") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+    return run("launchctl", ["print", `gui/${uid}/${SERVICE_LABEL}`]).status === 0;
+  }
+  return (
+    run("systemctl", ["--user", "is-enabled", "--quiet", "kimchi-bridge-gateway"]).status === 0 &&
+    run("systemctl", ["--user", "is-active", "--quiet", "kimchi-bridge-gateway"]).status === 0
+  );
+}
+
+export function installService(
+  entry: CliEntry,
+  options: InstallServiceOptions = {},
+): "launchd" | "systemd" | null {
+  if (serviceEnvOff()) return null;
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin" && platform !== "linux") return null;
+  const run: ServiceProcess = (command, args) =>
+    options.run ? options.run(command, args) : spawnSync(command, args, { stdio: "ignore" });
+  const sleep = options.sleep ?? Bun.sleepSync;
+  const service = platform === "darwin" ? "launchd" : "systemd";
+  const definition = serviceDefinition({
+    platform,
+    argv: [...entry.argv, "gateway", "run"],
+    home: homeDir(),
+    logPath: gatewayLogPath(),
+  });
+  const marker = serviceReloadPendingPath();
+  let current: string | undefined;
+  try {
+    current = readFileSync(definition.path, "utf8");
+  } catch {
+    /* a missing or unreadable definition is replaced below */
+  }
+  let pending = false;
+  try {
+    if (current === definition.content && serviceLoaded(platform, run) && !existsSync(marker))
+      return service;
+    pending = existsSync(marker);
+  } catch {
+    return null;
+  }
+  try {
+    if (current !== definition.content || pending) {
+      // The marker makes the next activation retry until this reload completes.
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, "");
+    }
+    if (current !== definition.content) writeFileAtomic(definition.path, definition.content, 0o644);
+  } catch {
+    return null;
+  }
+  if (platform === "darwin") {
+    try {
       const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-      const result = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, path], { stdio: "ignore" });
-      if (result.status !== 0) {
-        // An already-bootstrapped label answers with a bootstrap failure;
-        // kickstart covers the reload case.
-        spawnSync("launchctl", ["kickstart", "-k", `gui/${uid}/${SERVICE_LABEL}`], {
-          stdio: "ignore",
-        });
+      // kickstart -k restarts a loaded job with the definition launchd already holds and does not
+      // read a changed file; bootout returns before the old job is gone, so wait for print to fail.
+      run("launchctl", ["bootout", `gui/${uid}/${SERVICE_LABEL}`]);
+      let unloaded = false;
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const result = run("launchctl", ["print", `gui/${uid}/${SERVICE_LABEL}`]);
+        if (result.status !== 0) {
+          unloaded = true;
+          break;
+        }
+        if (attempt < 49) sleep(100);
       }
-      return "launchd";
+      if (!unloaded) return null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const result = run("launchctl", ["bootstrap", `gui/${uid}`, definition.path]);
+        if (result.status === 0) {
+          rmSync(marker, { force: true });
+          return service;
+        }
+        if (attempt < 2) sleep(400);
+      }
+      return null;
     } catch {
       return null;
     }
   }
-  if (process.platform === "linux") {
+  if (platform === "linux") {
     try {
-      const unit = `[Unit]
-Description=Kimchi bridge LLM gateway proxy
-
-[Service]
-ExecStart=${entry.join(" ")} gateway run
-Restart=always
-
-[Install]
-WantedBy=default.target
-`;
-      const path = systemdUnitPath();
-      writeFileAtomic(path, unit, 0o644);
-      const reload = spawnSync("systemctl", ["--user", "daemon-reload"], { stdio: "ignore" });
-      if (reload.error) return null;
-      spawnSync("systemctl", ["--user", "enable", "--now", "kimchi-bridge-gateway"], {
-        stdio: "ignore",
-      });
-      return "systemd";
+      const reload = run("systemctl", ["--user", "daemon-reload"]);
+      if (reload.status !== 0) return null;
+      for (const verb of ["enable", "restart"])
+        if (run("systemctl", ["--user", verb, "kimchi-bridge-gateway"]).status !== 0) return null;
+      rmSync(marker, { force: true });
+      return service;
     } catch {
       return null;
     }
   }
   return null;
+}
+
+/** Activation repairs an enabled proxy service; a reload that did not finish is retried by the next activation. */
+export function repairService(): void {
+  try {
+    const state = loadGatewayState();
+    if (state.enabled !== true || state.mode !== "proxy" || serviceEnvOff()) return;
+    const installed = installService(serviceEntry());
+    const current = loadGatewayState();
+    if (current.enabled !== true || current.mode !== "proxy") {
+      removeService();
+      return;
+    }
+    if (!installed) throw new Error("the service definition could not be loaded");
+  } catch (error) {
+    log(`gateway service repair failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function removeService(): void {
@@ -990,12 +1149,14 @@ function log(line: string): void {
   }
 }
 
-function spawnDaemon(): void {
-  const child = Bun.spawn([...cliEntry(), "gateway", "run"], {
+export function spawnDaemon(spawn: typeof Bun.spawn = Bun.spawn): void {
+  const launch = cliEntry();
+  const child = spawn([...launch.argv, "gateway", "run"], {
     stdin: "ignore",
     stdout: "ignore",
     stderr: "ignore",
     detached: true,
+    env: launch.env,
   });
   child.unref();
 }
@@ -1300,8 +1461,11 @@ export async function runDaemon(): Promise<void> {
     const candidate = preferred + offset;
     if ((await health(candidate)).ok) {
       // Our daemon is already listening, often the one `gateway enable` starts before it registers the service.
-      // launchd restarts its job 10 s after every exit, so the service waits for that daemon and then takes the port.
-      if (process.env.XPC_SERVICE_NAME !== SERVICE_LABEL) {
+      // Both service managers wait 10 s before restarting, so their services wait for that daemon and then take the port.
+      if (
+        process.env.XPC_SERVICE_NAME !== SERVICE_LABEL &&
+        process.env.KIMCHI_BRIDGE_RUN_AS_SERVICE !== "1"
+      ) {
         log(`daemon already running on ${candidate}`);
         return;
       }
@@ -1578,7 +1742,7 @@ export async function enable(
   } else {
     const outcome = await ensure();
     daemon = outcome === "running" || outcome === "started" ? outcome : "off";
-    service = installService(cliEntry());
+    service = installService(serviceEntry());
   }
   onMessage?.(`Gateway enabled through the local proxy (127.0.0.1:${port}).`);
   onMessage?.(
