@@ -95,7 +95,13 @@ For Codex, `kimchi bridge setup` (or `kimchi-bridge gateway enable`) is the only
 - **State.** Setup and the sidecar keep their state under `~/.local/state/kimchi-bridge`, and a gateway state file larger than 1 MiB is rejected rather than read partially.
 - **Login lifecycle.** `~/.codex/auth.json` belongs to Codex; logging in and refreshing tokens is its business.
 
-Run setup again and start a new Codex session after feed changes. Revert anytime:
+Run setup again and start a new Codex session after feed changes. While the gateway proxy is
+enabled, `gateway enable` and every install or update rewrite the managed LaunchAgent or systemd
+unit when it changed and try to reload it, so an older gateway invocation is replaced without
+manual edits. Shared-Kimchi runtime children always run in Bun mode, never as agent harnesses, and
+carry `KIMCHI_MEMORY=off` as additional containment. A standalone bridge binary runs without the Bun switch.
+
+Revert anytime:
 
 ```sh
 kimchi-bridge gateway disable
@@ -180,6 +186,8 @@ export KIMCHI_BRIDGE_ACTIVITY_URL=http://127.0.0.1:8765/imds/tool-calls:batchRec
 
 The receiver must be either `http://__imds.kimchi.internal` or plain HTTP on `127.0.0.1`, `localhost` or `[::1]`, with the exact path `/imds/tool-calls:batchRecord`. Credentials, query strings, fragments and other destinations are rejected. Sidekick supplies the remote IMDS receiver; for local replay the receiver is a separate service that you run, not the bridge.
 
+Native Kimchi sessions use the same workspace profile when the bridge CLI is available at its installed path (or under `KIMCHI_BRIDGE_BIN_DIR`). The built-in observer forwards native tool execution to `kimchi-bridge hook kimchi`; it does not contact KCP itself or alter the UI or ACP stream. Its ordered subprocess hook can add bounded latency while guaranteeing the invocation precedes its Observation, and it flushes any retained work during a bounded shutdown sync. The bridge owns capture privacy, durable pairing, retries and delivery. Without the workspace profile or an available bridge CLI, this observer is inert.
+
 After a hook, the bridge attempts delivery to that receiver. Workspace `sync` retries pending batches, and explicit `kimchi-bridge flush` drains the whole queue. Each JSON batch contains up to 100 events and targets 1 MiB. It must be accepted with one receipt per event:
 
 ```json
@@ -194,7 +202,7 @@ After a hook, the bridge attempts delivery to that receiver. Workspace `sync` re
 }
 ```
 
-Valid statuses are `RECEIPT_STATUS_ACCEPTED`, `RECEIPT_STATUS_UNCHANGED` and `RECEIPT_STATUS_REJECTED`. Network failures and invalid or unsuccessful replies retain the exact batch for retry. HTTP 413 splits it in causal order; HTTP 409 rebuilds it under a new batch ID.
+Valid statuses are `RECEIPT_STATUS_ACCEPTED`, `RECEIPT_STATUS_UNCHANGED` and `RECEIPT_STATUS_REJECTED`. Network failures and invalid or unsuccessful replies retain the exact batch for retry. HTTP 413 splits it in causal order; HTTP 409 rebuilds it under a new batch ID. A structured KCP 400 response with `invalid_activity_batch` or `control_not_recording` is terminal instead: the frozen batch's events become local `REJECTED` receipts with a bounded reason code, which unblocks later batches. Unrecognized, HTML, or text 400 responses are not terminal evidence and retain that frozen batch for retry.
 
 Changing the shell environment does not update an already-running client. Restart Claude Code or Codex after changing these settings, or run `kimchi-bridge flush` yourself with the new environment.
 
