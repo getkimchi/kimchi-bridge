@@ -2,6 +2,9 @@ import { expect, test } from "bun:test";
 import { inspectRequest, requestModel } from "../src/request-body.ts";
 import { planProxyAuth } from "../src/proxy-auth.ts";
 import { CODEX_ORDINARY_ROUTE, CODEX_SUBSCRIPTION_ROUTE } from "../src/codex.ts";
+import { deleteCredential, saveCredential, type OAuthCredential } from "../src/oauth.ts";
+
+const org = "22222222-2222-4222-8222-222222222222";
 
 const responses = "http://127.0.0.1:8766/openai/v1/responses";
 const apiKey = { apiUrl: "https://api.cast.ai", token: "castai_v1_key" };
@@ -54,6 +57,55 @@ test("planProxyAuth keeps the ChatGPT login and adds the Kimchi key for a subscr
     Authorization: "Bearer header.payload.signature",
     "X-API-Key": "castai_v1_key",
   });
+});
+
+test("planProxyAuth keeps the ChatGPT login, Kimchi bearer, and org for auto", async () => {
+  const credential: OAuthCredential = {
+    region: "us",
+    tokenUrl: "https://login.kimchi.dev/oauth/token",
+    clientId: "c",
+    useIdToken: true,
+    accessToken: "access",
+    idToken: "id-token",
+    refreshToken: "refresh",
+    expires: Date.now() + 3600_000,
+    orgId: org,
+    orgName: "Org",
+  };
+  saveCredential(credential);
+  try {
+    const plan = planProxyAuth({
+      request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+      pathname: "/openai/v1/responses",
+      model: "auto",
+      routeFor: subscription,
+      credential,
+    });
+    expect(plan.kind).toBe("authenticated");
+    if (plan.kind !== "authenticated") return;
+    expect(plan.subscription).toBe(true);
+    expect(await plan.headers()).toEqual({
+      Authorization: "Bearer header.payload.signature",
+      "X-API-Key": "id-token",
+      "X-CastAi-Organization-Id": org,
+    });
+  } finally {
+    deleteCredential();
+  }
+});
+
+test("planProxyAuth strips the ChatGPT login from auto without a subscription route", async () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    pathname: "/openai/v1/responses",
+    model: "auto",
+    routeFor: ordinary,
+    signIn: apiKey,
+  });
+  expect(plan.kind).toBe("authenticated");
+  if (plan.kind !== "authenticated") return;
+  expect(plan.subscription).toBe(false);
+  expect(await plan.headers()).toEqual({ Authorization: "Bearer castai_v1_key" });
 });
 
 test("planProxyAuth refuses a subscription without a ChatGPT login or a usable Kimchi key", () => {

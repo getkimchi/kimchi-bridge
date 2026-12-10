@@ -336,6 +336,26 @@ test("buildCodexCatalog maps feed providers, filters unusable rows, and deduplic
   expect(buildCodexCatalog([subscription("chat-only", "chat")], false).models).toEqual([]);
 });
 
+test("buildCodexCatalog sends virtual auto through the subscription route only with a ChatGPT login", () => {
+  const feed = [
+    { ...models[0], slug: "deepseek-v4", provider: "openai" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+    { ...models[1], slug: "gpt-6.1-terra", display_name: "GPT 6.1 Terra", provider: "chatgpt" },
+  ];
+  const available = buildCodexCatalog(feed, true);
+  expect(available.routes).toEqual({
+    "deepseek-v4": "kimchi-dev",
+    auto: "kimchi-dev/openai-codex",
+    "gpt-6.1-terra": "kimchi-dev/openai-codex",
+  });
+  const unavailable = buildCodexCatalog(feed, false);
+  expect(unavailable.routes).toEqual({
+    "deepseek-v4": "kimchi-dev",
+    auto: "kimchi-dev",
+  });
+  expect(unavailable.models.map((model) => model.slug)).toEqual(["deepseek-v4", "auto"]);
+});
+
 test("strip and merge preserve user sections and replace only the kimchi block", () => {
   const existing = `model_provider = "openai"
 model = "gpt-5"
@@ -771,6 +791,7 @@ test("enable with an API key routes through the local proxy and keeps the key ou
 test("enable accepts ChatGPT subscription rows with org-bound CAST AI SSO", async () => {
   process.env.KIMCHI_BASE_URL = modelsEndpoint([
     ...models,
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
     { ...models[1], slug: "gpt-5.5", display_name: "GPT 5.5", provider: "chatgpt" },
   ]);
   oauthCredential();
@@ -784,6 +805,7 @@ test("enable accepts ChatGPT subscription rows with org-bound CAST AI SSO", asyn
   expect(catalog.routes).toEqual({
     "minimax-m3": "kimchi-dev",
     "kimi-k2.6": "kimchi-dev",
+    auto: "kimchi-dev/openai-codex",
     "gpt-5.5": "kimchi-dev/openai-codex",
   });
   expect(readFileSync(join(root, "home", ".codex", "auth.json"), "utf8")).toBe(authBefore);
