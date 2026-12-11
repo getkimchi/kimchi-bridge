@@ -70,6 +70,16 @@ export class LedgerFencedError extends Error {
   }
 }
 
+/** The ledger writer was held by another process for the whole bounded wait. Nothing was
+ * written; the caller may try again later. */
+export class LedgerBusyError extends Error {
+  readonly code = "pr-cost-ledger/busy";
+  constructor(readonly waitedMs: number) {
+    super(`The ledger writer stayed busy for ${waitedMs} ms; no writer epoch was granted`);
+    this.name = "LedgerBusyError";
+  }
+}
+
 let sqlite: typeof Sqlite | undefined;
 function bunSqlite(): typeof Sqlite {
   if (!sqlite) {

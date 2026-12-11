@@ -1,19 +1,25 @@
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
 import { afterEach, expect, it } from "bun:test";
 import type { WorkRecord } from "../../src/ledger/work-record.js";
+import { createMemoryRecords } from "../../src/ledger/memory-records.js";
 import {
+  acquireLedgerWriterEpoch,
   backendFor,
   capture,
   closeBackends,
   diagnostic,
   readRecords,
   setNote,
+  useBackendFactory,
 } from "../../src/ledger/records.js";
 import {
   acquireWriterEpoch,
+  LedgerBusyError,
   LedgerFencedError,
   openStore,
   readWriterEpoch,
@@ -36,6 +42,7 @@ import type { HostPorts } from "../../src/reconcile/host.js";
  */
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const DRIVER = join(ROOT, "test/ledger/ledger-driver.ts");
 
 const dirs: string[] = [];
 function agentDir(): string {
@@ -45,6 +52,7 @@ function agentDir(): string {
 }
 afterEach(() => {
   closeBackends();
+  useBackendFactory(null);
   while (dirs.length) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
@@ -58,6 +66,19 @@ function record(workId: string, requestId: string): WorkRecord {
     scope: null,
     recordedAt: "2026-10-01T00:00:00.000Z",
   };
+}
+
+/** Another process holding the writer lock; `done` settles when it has released it. */
+async function holdWriter(dir: string, ms: number): Promise<{ done: Promise<number | null> }> {
+  const child = spawn("bun", [DRIVER, "hold-writer", dir, String(ms)], {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const lines = createInterface({ input: child.stdout! });
+  const first = await lines[Symbol.asyncIterator]().next();
+  if (first.done || (JSON.parse(first.value) as { held?: boolean }).held !== true)
+    throw new Error("holder did not report a held writer");
+  return { done: new Promise<number | null>((resolve) => child.once("exit", resolve)) };
 }
 
 /** Two rows the fenced tx below tries to write; the test proves neither lands. */
@@ -243,6 +264,97 @@ it("a pass granted the live epoch imports; a stale epoch writes nothing", async 
     writer.close();
   }
 }, 30_000);
+
+it("a lease holder grants epochs from the ledger connection it already has", async () => {
+  // No store of its own: the holder is a session whose ledger backend is long since open.
+  const first = agentDir();
+  seedJournal(first);
+  expect(readRecords(first)).toHaveLength(0);
+  const older = acquireLedgerWriterEpoch(first);
+  const newer = acquireLedgerWriterEpoch(first);
+  expect(older).toBe(1);
+  expect(newer).toBe(2);
+  const reader = openStore(first);
+  try {
+    expect(readWriterEpoch(reader.db)).toBe(2);
+  } finally {
+    reader.close();
+  }
+  // The pass granted the older epoch is fenced out: its journal import writes nothing.
+  await runReconciliationPass({ files: true, epoch: older }, passHost(first), {
+    signal: new AbortController().signal,
+    assertLease: () => {},
+  });
+  expect(readRecords(first)).toHaveLength(0);
+  // The pass granted the newest one imports.
+  await runReconciliationPass({ files: true, epoch: newer }, passHost(first), {
+    signal: new AbortController().signal,
+    assertLease: () => {},
+  });
+  expect(readRecords(first)).toHaveLength(1);
+}, 30_000);
+
+it("a warm grant fails within the capture window while another process holds the writer", async () => {
+  const dir = agentDir();
+  const first = acquireLedgerWriterEpoch(dir);
+  if (first === undefined) throw new Error("SQLite did not grant a writer epoch");
+  const holder = await holdWriter(dir, 3000);
+  try {
+    const startedAtMs = performance.now();
+    let failure: unknown;
+    try {
+      acquireLedgerWriterEpoch(dir);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(LedgerBusyError);
+    expect(performance.now() - startedAtMs).toBeLessThan(1500);
+  } finally {
+    await holder.done;
+  }
+  expect(acquireLedgerWriterEpoch(dir)).toBe(first + 1);
+}, 10_000);
+
+it("a failed grant leaves the connection's normal busy timeout in place", async () => {
+  const dir = agentDir();
+  expect(acquireLedgerWriterEpoch(dir)).toBe(1);
+  const holder = await holdWriter(dir, 1500);
+  try {
+    expect(() => acquireLedgerWriterEpoch(dir)).toThrow(LedgerBusyError);
+    setNote(dir, "w", "busy-timeout", "restored");
+  } finally {
+    await holder.done;
+  }
+  expect(backendFor(dir).getNote("w", "busy-timeout")).toBe("restored");
+}, 10_000);
+
+it("a cold grant fails within the capture window while another process holds the writer", async () => {
+  const dir = agentDir();
+  expect(acquireLedgerWriterEpoch(dir)).toBe(1);
+  closeBackends();
+  const holder = await holdWriter(dir, 3000);
+  try {
+    const startedAtMs = performance.now();
+    let failure: unknown;
+    try {
+      acquireLedgerWriterEpoch(dir);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(LedgerBusyError);
+    expect(performance.now() - startedAtMs).toBeLessThan(1500);
+  } finally {
+    await holder.done;
+  }
+  expect(acquireLedgerWriterEpoch(dir)).toBe(2);
+}, 10_000);
+
+it("a backend without a cross-process store grants no epoch", () => {
+  const dir = agentDir();
+  const memory = createMemoryRecords();
+  useBackendFactory(() => memory);
+  expect(acquireLedgerWriterEpoch(dir)).toBeUndefined();
+});
 
 it("an inline pass fenced out by a later handover does not fence the session's capture", async () => {
   const dir = agentDir();

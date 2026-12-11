@@ -31,11 +31,13 @@ import {
   type WorkSummaryView,
 } from "./row-log.js";
 import {
+  acquireWriterEpoch,
   BUSY_TIMEOUT_MS,
   CAPTURE_BUSY_TIMEOUT_MS,
   currentLedgerWriteFence,
   ensureProjectionVersion,
   isBusyError,
+  LedgerBusyError,
   LedgerFencedError,
   type LedgerStore,
   openStore,
@@ -132,6 +134,11 @@ export interface RecordBackend {
   /** The persisted writer epoch of this backend's store, for the file-write fence check; absent
    * on backends without a cross-process store (the in-memory double). */
   writerEpoch?(): number;
+  /** Bumps the persisted writer epoch on this backend's own connection and returns the new
+   * value (store.ts, acquireWriterEpoch); absent on backends without a cross-process store.
+   * The wait for a busy writer is bounded by `busyMs` (default and maximum
+   * `CAPTURE_BUSY_TIMEOUT_MS`), and a writer that stays busy throws `LedgerBusyError`. */
+  acquireWriterEpoch?(busyMs?: number): number;
   /** Measured write-transaction durations of this backend's connection, for the bounded-
    * transaction budget; absent on backends that do not measure (the in-memory double). */
   txDurations?(): TxDurations;
@@ -314,6 +321,30 @@ export function assertLedgerWritable(agentDir: string): void {
     if (held !== fence.epoch) throw new LedgerFencedError(held, fence.epoch);
   }
   fence.assertWritable();
+}
+
+/** Grants a new writer epoch from the ledger connection this process already holds for the
+ * agent directory, for a lease holder that has no store of its own (a session granting a
+ * reconciliation pass). The holder calls it once per pass it grants, outside any fenced context
+ * of that agent directory, and passes the result as `PassInput.epoch`; every pass granted an
+ * earlier epoch is fenced out from then on. Undefined when the backend has no cross-process
+ * store (the in-memory double): there is no epoch to move, and the pass runs unfenced. It waits
+ * at most `CAPTURE_BUSY_TIMEOUT_MS` in total for a writer held by another process, including a
+ * cold ledger open, then throws `LedgerBusyError`; nothing was granted and no earlier epoch was
+ * fenced out, so the holder should skip that pass and grant again on its next attempt. */
+export function acquireLedgerWriterEpoch(agentDir: string): number | undefined {
+  const startedAtMs = performance.now();
+  let backend: RecordBackend;
+  try {
+    // A cold process opens the ledger inside the same bounded window capture uses.
+    backend = captureBackendFor(agentDir, CAPTURE_BUSY_TIMEOUT_MS);
+  } catch (error) {
+    if (isBusyError(error)) throw new LedgerBusyError(Math.ceil(performance.now() - startedAtMs));
+    throw error;
+  }
+  if (!backend.acquireWriterEpoch) return undefined;
+  const remainingMs = CAPTURE_BUSY_TIMEOUT_MS - Math.ceil(performance.now() - startedAtMs);
+  return backend.acquireWriterEpoch(Math.max(0, remainingMs));
 }
 
 export function backendFor(agentDir: string): RecordBackend {
@@ -667,6 +698,26 @@ function blockingCaptureCommit(commit: () => void): void {
   }
 }
 
+/** Whether this capture may park its record in the spool. The session's own capture always may.
+ * A capture issued inside a reconciliation pass's write fence may only while the pass is still
+ * the writer: the spool append is a plain file write that no transaction surrounds, and the
+ * writer is busy precisely when a new lease holder is at work, so an unchecked append would
+ * hand a fenced-out pass's record to the new holder's next spool import. The fence check throws
+ * (the epoch moved, or the writable hook refused), which fails the capture like a fenced
+ * transaction would. Without an open backend the epoch cannot be read inside the capture
+ * window; the record then takes the blocking commit, whose transaction carries the fence.
+ * The fence check and the spool append are two steps with no lock between them, so a new holder
+ * can be granted the epoch in between and import that record. The record is a real capture made
+ * before the handover, so the result is the same as if its transaction had committed a moment
+ * earlier. */
+function captureMaySpool(agentDir: string): boolean {
+  const fence = currentLedgerWriteFence();
+  if (!fence || fence.agentDir !== agentDir) return true;
+  if (!backends.has(agentDir)) return false;
+  assertLedgerWritable(agentDir);
+  return true;
+}
+
 export function capture(agentDir: string, record: WorkRecord, sourcePath: string | null): void {
   // The total bounded-return budget: planning, the busy wait and the spool append must all
   // fit inside the capture acceptance window (round-6 failure-010: a hoisted plan on a
@@ -763,7 +814,7 @@ export function capture(agentDir: string, record: WorkRecord, sourcePath: string
     backend = captureBackendFor(agentDir, remainingBudgetMs());
   } catch (error) {
     if (!isBusyError(error)) throw error;
-    if (spoolCaptureLine(agentDir, record.sessionId, line)) return;
+    if (captureMaySpool(agentDir) && spoolCaptureLine(agentDir, record.sessionId, line)) return;
     blockingCaptureCommit(() => commitInto(backendFor(agentDir)));
     return;
   }
@@ -781,7 +832,7 @@ export function capture(agentDir: string, record: WorkRecord, sourcePath: string
   const commit = () => commitPlanned(backend, planned);
   const busyMs = remainingBudgetMs();
   if (busyMs > 0 && backend.tryCaptureTx(commit, busyMs)) return;
-  if (spoolCaptureLine(agentDir, record.sessionId, line)) return;
+  if (captureMaySpool(agentDir) && spoolCaptureLine(agentDir, record.sessionId, line)) return;
   blockingCaptureCommit(() => commitInto(backendFor(agentDir)));
 }
 
@@ -2176,6 +2227,21 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
   return {
     tx: runTx,
     writerEpoch: () => readWriterEpoch(db),
+    acquireWriterEpoch: (busyMs?: number): number => {
+      const window = Math.max(
+        0,
+        Math.min(busyMs ?? CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_BUSY_TIMEOUT_MS),
+      );
+      db.exec(`PRAGMA busy_timeout=${window}`);
+      try {
+        return acquireWriterEpoch(store);
+      } catch (error) {
+        if (isBusyError(error)) throw new LedgerBusyError(window);
+        throw error;
+      } finally {
+        db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS}`);
+      }
+    },
     prepareHeadPublication: (bodyBytes) => prepareHeadPublication(db, bodyBytes),
     txDurations: () => txDurations(store),
     resetTxDurations: () => resetTxDurations(store),

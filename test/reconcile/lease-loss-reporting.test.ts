@@ -8,7 +8,7 @@ import { backendFor, closeBackends } from "../../src/ledger/records.js";
 import { ledgerDbPath } from "../../src/ledger/store.js";
 import type { HostPorts } from "../../src/reconcile/host.js";
 import { setDefaultHostPorts, withHostPorts } from "../../src/reconcile/host-ports.js";
-import { runReconciliationPass } from "../../src/reconcile/pass.js";
+import { ReconcileLeaseLostError, runReconciliationPass } from "../../src/reconcile/pass.js";
 import {
   reportingStatePath,
   reportingStateVersionPath,
@@ -190,11 +190,16 @@ test("a lease lost inside the reporting channel stops every later write and uplo
   expect(whole.assertions).toBeGreaterThan(2);
 
   // Every assertion the channel makes is tried as the one that fails, the ones after it froze
-  // its queue state included. Whether the pass then rejects or resolves depends on where the
-  // channel caught the failure; what it may not do is write or send.
+  // its queue state included. Wherever the channel caught the failure, the pass rejects with
+  // the lost lease (it never resolves, and so never reports the channel as ok), and it neither
+  // writes nor sends.
   for (let loseAt = 1; loseAt <= whole.assertions; loseAt++) {
     const run = await reportingPass(loseAt);
     if (run.atLoss === undefined) throw new Error(`assertion ${loseAt} was never reached`);
+    expect({ loseAt, lost: run.outcome instanceof ReconcileLeaseLostError }).toEqual({
+      loseAt,
+      lost: true,
+    });
     // Compared as one value per assertion point, so a failure names the point.
     expect({ loseAt, written: run.after }).toEqual({ loseAt, written: run.atLoss });
     expect({ loseAt, fetches: run.fetches.length }).toEqual({ loseAt, fetches: run.fetchesAtLoss });
