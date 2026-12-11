@@ -27,7 +27,9 @@ test("planProxyAuth rejects a request with no sign-in at all", () => {
 
 test("planProxyAuth gives an ordinary model the saved Kimchi key alone", async () => {
   const plan = planProxyAuth({
-    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    request: subscriptionRequest({
+      authorization: "Bearer header.payload.signature",
+    }),
     pathname: "/openai/v1/responses",
     model: "deepseek-v4",
     routeFor: ordinary,
@@ -36,7 +38,9 @@ test("planProxyAuth gives an ordinary model the saved Kimchi key alone", async (
   expect(plan.kind).toBe("authenticated");
   if (plan.kind !== "authenticated") return;
   expect(plan.subscription).toBe(false);
-  expect(await plan.headers()).toEqual({ Authorization: "Bearer castai_v1_key" });
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer castai_v1_key",
+  });
 });
 
 test("planProxyAuth keeps the ChatGPT login and adds the Kimchi key for a subscription", async () => {
@@ -75,7 +79,9 @@ test("planProxyAuth keeps the ChatGPT login, Kimchi bearer, and org for auto", a
   saveCredential(credential);
   try {
     const plan = planProxyAuth({
-      request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+      request: subscriptionRequest({
+        authorization: "Bearer header.payload.signature",
+      }),
       pathname: "/openai/v1/responses",
       model: "auto",
       routeFor: subscription,
@@ -94,9 +100,11 @@ test("planProxyAuth keeps the ChatGPT login, Kimchi bearer, and org for auto", a
   }
 });
 
-test("planProxyAuth strips the ChatGPT login from auto without a subscription route", async () => {
+test("planProxyAuth keeps a real ChatGPT login for auto on an ordinary route", async () => {
   const plan = planProxyAuth({
-    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    request: subscriptionRequest({
+      authorization: "Bearer header.payload.signature",
+    }),
     pathname: "/openai/v1/responses",
     model: "auto",
     routeFor: ordinary,
@@ -104,9 +112,29 @@ test("planProxyAuth strips the ChatGPT login from auto without a subscription ro
   });
   expect(plan.kind).toBe("authenticated");
   if (plan.kind !== "authenticated") return;
-  expect(plan.subscription).toBe(false);
-  expect(await plan.headers()).toEqual({ Authorization: "Bearer castai_v1_key" });
+  expect(plan.subscription).toBe(true);
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer header.payload.signature",
+    "X-API-Key": "castai_v1_key",
+  });
 });
+
+for (const authorization of [undefined, "Bearer kimchi-gateway"])
+  test(`planProxyAuth lets auto drop a ChatGPT login after logout (${authorization ?? "no authorization header"})`, async () => {
+    const plan = planProxyAuth({
+      request: subscriptionRequest(authorization ? { authorization } : {}),
+      pathname: "/openai/v1/responses",
+      model: "auto",
+      routeFor: subscription,
+      signIn: apiKey,
+    });
+    expect(plan.kind).toBe("authenticated");
+    if (plan.kind !== "authenticated") return;
+    expect(plan.subscription).toBe(false);
+    expect(await plan.headers()).toEqual({
+      Authorization: "Bearer castai_v1_key",
+    });
+  });
 
 test("planProxyAuth refuses a subscription without a ChatGPT login or a usable Kimchi key", () => {
   const noLogin = planProxyAuth({
@@ -118,7 +146,9 @@ test("planProxyAuth refuses a subscription without a ChatGPT login or a usable K
   });
   expect(noLogin.kind).toBe("missing-subscription-credentials");
   const ssoWithoutOrg = planProxyAuth({
-    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    request: subscriptionRequest({
+      authorization: "Bearer header.payload.signature",
+    }),
     pathname: "/openai/v1/responses",
     model: "gpt-6.1-sol",
     routeFor: subscription,
@@ -153,7 +183,9 @@ test("planProxyAuth treats a subscription model on another path as an ordinary c
   expect(plan.kind).toBe("authenticated");
   if (plan.kind !== "authenticated") return;
   expect(plan.subscription).toBe(false);
-  expect(await plan.headers()).toEqual({ Authorization: "Bearer castai_v1_key" });
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer castai_v1_key",
+  });
 });
 
 test("inspectRequest parses only when asked and never alters the forwarded bytes", async () => {
