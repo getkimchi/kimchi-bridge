@@ -24,8 +24,11 @@ import { setDefaultHostPorts } from "../../../src/reconcile/host-ports.js";
 import * as summaries from "../../../src/reconcile/work-attribution/summary.js";
 import { lookupFailureReason } from "../../../src/reconcile/pull-request-status/provider-records.js";
 import {
+  hydrateWorkPullRequestUpdates,
+  readWorkPullRequestChanges,
   readWorkPullRequestUpdates,
   reconcileWorkPullRequests,
+  workPullRequestSnapshot,
   type WorkPullRequestUpdate,
 } from "../../../src/reconcile/pull-request-status/pull-requests.js";
 import { pinAgentDir } from "../../../src/ledger/store.js";
@@ -2316,5 +2319,79 @@ describe("discovery starvation", () => {
         readWorkPullRequestUpdates(agentDir).find((row) => row.sha === knownSha)?.pullRequests[0]
           .state,
       ).toBe("merged");
+  });
+});
+
+describe("paged durable pull-request reads", () => {
+  it("hydrates to the same snapshot as a fresh synchronous reader and then reports no changes", async () => {
+    seed({
+      recordedAt: "2026-10-01T12:00:00Z",
+      prLookup: { status: "linked", checkedAt: "2026-10-01T12:00:00Z" },
+      pullRequests: [stored()],
+    });
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    await hydrateWorkPullRequestUpdates(agentDir);
+    const hydrated = workPullRequestSnapshot(agentDir);
+    const fresh = await restartedPullRequests();
+    expect(hydrated).toEqual(fresh.readWorkPullRequestUpdates(agentDir));
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+  });
+
+  it("delivers only the changed commit after a durable lookup append", async () => {
+    seed({ recordedAt: "2026-10-01T12:00:00Z" });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    seed({
+      recordedAt: "2026-10-01T12:00:00Z",
+      prLookup: { status: "linked", checkedAt: "2026-10-01T12:00:00Z" },
+      pullRequests: [stored()],
+    });
+    const changed = readWorkPullRequestChanges(agentDir);
+    expect(changed).toHaveLength(1);
+    expect(changed[0].pullRequests[0]).toMatchObject({ number: 7, state: "open" });
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+  });
+
+  it("shares one hydration between concurrent callers", async () => {
+    seed();
+    const backend = ledger.backendFor(agentDir);
+    const pages = vi.spyOn(backend, "readRecordsTypePage");
+    const first = hydrateWorkPullRequestUpdates(agentDir);
+    const second = hydrateWorkPullRequestUpdates(agentDir);
+    expect(second).toBe(first);
+    await Promise.all([first, second]);
+    expect(pages).toHaveBeenCalledTimes(1);
+    expect(workPullRequestSnapshot(agentDir)).toHaveLength(1);
+  });
+
+  it("aborts a partial hydration and retries it completely", async () => {
+    for (let index = 0; index < 40; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const controller = new AbortController();
+    const backend = ledger.backendFor(agentDir);
+    const original = backend.readRecordsTypePage.bind(backend);
+    vi.spyOn(backend, "readRecordsTypePage").mockImplementation((...args) => {
+      const page = original(...args);
+      controller.abort();
+      return page;
+    });
+    await expect(hydrateWorkPullRequestUpdates(agentDir, controller.signal)).rejects.toThrow();
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(workPullRequestSnapshot(agentDir)).toHaveLength(40);
+  });
+
+  it("makes an inline pass wait for hydration instead of starting another historical scan", async () => {
+    seed();
+    const backend = ledger.backendFor(agentDir);
+    const reads: { modifiedSince?: number }[] = [];
+    const original = backend.readRecords.bind(backend);
+    vi.spyOn(backend, "readRecords").mockImplementation((opts, checkBudget) => {
+      reads.push(opts);
+      return original(opts, checkBudget);
+    });
+    const hydration = hydrateWorkPullRequestUpdates(agentDir);
+    const pass = lookup();
+    await Promise.all([hydration, pass]);
+    expect(reads.some((opts) => opts.modifiedSince !== undefined)).toBe(true);
   });
 });

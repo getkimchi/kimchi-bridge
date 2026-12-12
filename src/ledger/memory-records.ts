@@ -402,6 +402,16 @@ export function createMemoryRecords(): RecordBackend {
         checkBudget?.();
         return { ...row, position: after + index + 1 };
       }),
+    readRecordsTypePage: (type, after, through, limit, checkBudget) => {
+      const end = Math.min(through, order.length);
+      const rows: PositionedRecord[] = [];
+      for (let index = after; index < end && rows.length < limit; index++) {
+        checkBudget?.();
+        const row = order[index];
+        if (row.type === type) rows.push({ ...row, position: index + 1 });
+      }
+      return rows;
+    },
     readRecordsSincePage: (modifiedSince, after, through, limit, checkBudget) => {
       const rows: PositionedRecord[] = [];
       for (

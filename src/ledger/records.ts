@@ -236,6 +236,14 @@ export interface RecordBackend {
     limit: number,
     checkBudget?: () => void,
   ): PositionedRecord[];
+  /** Pages one record type in global rowid order within a pinned watermark. */
+  readRecordsTypePage(
+    type: string,
+    after: number,
+    through: number,
+    limit: number,
+    checkBudget?: () => void,
+  ): PositionedRecord[];
   /** Pages the incremental window (records with imported_at >= modifiedSince) in rowid order within a
    * pinned watermark, so a large append backlog is read page by page instead of one uninterruptible scan. */
   readRecordsSincePage(
@@ -332,18 +340,25 @@ export function assertLedgerWritable(agentDir: string): void {
  * at most `CAPTURE_BUSY_TIMEOUT_MS` in total for a writer held by another process, including a
  * cold ledger open, then throws `LedgerBusyError`; nothing was granted and no earlier epoch was
  * fenced out, so the holder should skip that pass and grant again on its next attempt. */
-export function acquireLedgerWriterEpoch(agentDir: string): number | undefined {
+export function acquireLedgerWriterEpoch(
+  agentDir: string,
+  options?: { busyMs?: number },
+): number | undefined {
   const startedAtMs = performance.now();
+  const busyMs = Math.max(
+    0,
+    Math.min(options?.busyMs ?? CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_BUSY_TIMEOUT_MS),
+  );
   let backend: RecordBackend;
   try {
     // A cold process opens the ledger inside the same bounded window capture uses.
-    backend = captureBackendFor(agentDir, CAPTURE_BUSY_TIMEOUT_MS);
+    backend = captureBackendFor(agentDir, busyMs);
   } catch (error) {
     if (isBusyError(error)) throw new LedgerBusyError(Math.ceil(performance.now() - startedAtMs));
     throw error;
   }
   if (!backend.acquireWriterEpoch) return undefined;
-  const remainingMs = CAPTURE_BUSY_TIMEOUT_MS - Math.ceil(performance.now() - startedAtMs);
+  const remainingMs = busyMs - Math.ceil(performance.now() - startedAtMs);
   return backend.acquireWriterEpoch(Math.max(0, remainingMs));
 }
 
@@ -1003,6 +1018,12 @@ export function readRecordsSinceSql(hint: boolean): string {
   return `SELECT ${recordColumnsSql()} FROM work_records ${hint ? "INDEXED BY work_records_imported " : ""}WHERE imported_at >= ? ORDER BY rowid`;
 }
 
+/** A typed incremental read rides the import-time index and filters type inside SQLite; scanning
+ * every row of a large type just to discard its history would otherwise hold the caller's UI loop. */
+export function readRecordsTypedSinceSql(hint: boolean): string {
+  return `SELECT ${recordColumnsSql()} FROM work_records ${hint ? "INDEXED BY work_records_imported " : ""}WHERE imported_at >= ? AND type = ? ORDER BY rowid`;
+}
+
 function recordColumnsSql(): string {
   return "record_hash AS recordHash, type, work_id AS workId, session_id AS sessionId, body, source_path AS sourcePath, source_generation AS sourceGeneration, source_offset AS sourceOffset, imported_at AS importedAt";
 }
@@ -1056,6 +1077,39 @@ export interface WindowedRecord {
  * rowid ranges and stay unhinted. */
 export function readRecordsSincePageSql(first: boolean): string {
   return `SELECT rowid AS position, ${recordColumnsSql()} FROM work_records ${first ? "INDEXED BY work_records_imported " : ""}WHERE imported_at >= ?${first ? "" : " AND rowid > ?"} AND rowid <= ? ORDER BY rowid LIMIT ?`;
+}
+
+/** One record type, read in small pages and parsed per page so a cold historical load can yield to
+ * the UI loop. `onRecord` avoids retaining the full history; without it the anchored rows are returned. */
+export async function readRecordsTypeAsync(
+  agentDir: string,
+  type: WorkRecord["type"],
+  checkBudget: () => void,
+  stretch: () => Promise<void> = () => setImmediate(),
+  onRecord?: (record: WindowedRecord) => void,
+): Promise<WindowedRecord[]> {
+  checkBudget();
+  const backend = backendFor(agentDir);
+  const through = backend.recordWatermark();
+  const records: WindowedRecord[] = [];
+  let after = 0;
+  while (after < through) {
+    await stretch();
+    checkBudget();
+    const page = backend.readRecordsTypePage(type, after, through, 32, checkBudget);
+    if (!page.length) break;
+    for (const row of page) {
+      checkBudget();
+      const anchored = windowedRow(row);
+      if (anchored !== undefined) {
+        if (onRecord) onRecord(anchored);
+        else records.push(anchored);
+      }
+    }
+    after = page[page.length - 1].position;
+  }
+  checkBudget();
+  return records;
 }
 
 /** The incremental window (imported_at >= modifiedSince), paged rowid-cursored for a caller driving
@@ -2120,13 +2174,24 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
   let readRecordsSince = db.query<StoredRecord, [number]>(
     readRecordsSinceSql(workRecordsImportedPresent(db)),
   );
+  let readRecordsTypedSince = db.query<StoredRecord, [number, string]>(
+    readRecordsTypedSinceSql(workRecordsImportedPresent(db)),
+  );
   /** A contended open may have deferred the additive index, leaving this connection unhinted. The
    * windowed read retries the deferred apply lazily (contention is usually gone by the next read)
    * and re-prepares the hinted statement, so a cached backend self-heals within one process. */
   const readSinceStatement = (): typeof readRecordsSince => {
-    if (store.additiveDeferred && store.tryAdditiveSchema())
+    if (store.additiveDeferred && store.tryAdditiveSchema()) {
       readRecordsSince = db.query<StoredRecord, [number]>(readRecordsSinceSql(true));
+      readRecordsTypedSince = db.query<StoredRecord, [number, string]>(
+        readRecordsTypedSinceSql(true),
+      );
+    }
     return readRecordsSince;
+  };
+  const readTypedSinceStatement = (): typeof readRecordsTypedSince => {
+    readSinceStatement();
+    return readRecordsTypedSince;
   };
   const readRecordsSession = db.query<StoredRecord, [string]>(
     `SELECT ${recordColumns} FROM work_records WHERE session_id = ? ORDER BY rowid`,
@@ -2139,6 +2204,9 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
   );
   const recordPage = db.query<PositionedRecord, [number, number, number]>(
     `SELECT rowid AS position, ${recordColumns} FROM work_records WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`,
+  );
+  const recordTypePage = db.query<PositionedRecord, [string, number, number, number]>(
+    `SELECT rowid AS position, ${recordColumns} FROM work_records WHERE type = ? AND rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`,
   );
   const recordSincePage = db.query<PositionedRecord, [number, number, number, number]>(
     readRecordsSincePageSql(false),
@@ -2364,13 +2432,15 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
       const source =
         opts.workId !== undefined
           ? readRecordsWork.iterate(opts.workId)
-          : opts.type !== undefined
-            ? readRecordsType.iterate(opts.type)
-            : opts.modifiedSince !== undefined
-              ? readSinceStatement().iterate(opts.modifiedSince)
-              : opts.sessionId !== undefined
-                ? readRecordsSession.iterate(opts.sessionId)
-                : readRecordsAll.iterate();
+          : opts.type !== undefined && opts.modifiedSince !== undefined
+            ? readTypedSinceStatement().iterate(opts.modifiedSince, opts.type)
+            : opts.type !== undefined
+              ? readRecordsType.iterate(opts.type)
+              : opts.modifiedSince !== undefined
+                ? readSinceStatement().iterate(opts.modifiedSince)
+                : opts.sessionId !== undefined
+                  ? readRecordsSession.iterate(opts.sessionId)
+                  : readRecordsAll.iterate();
       const rows: StoredRecord[] = [];
       try {
         for (const row of source) {
@@ -2386,6 +2456,8 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
         // Bun 1.4 leaves an interrupted iterator's cursor positioned mid-result.
         // get() resets before and after one row; it never drains the remaining history.
         if (opts.workId !== undefined) readRecordsWork.get(opts.workId);
+        else if (opts.type !== undefined && opts.modifiedSince !== undefined)
+          readTypedSinceStatement().get(opts.modifiedSince, opts.type);
         else if (opts.type !== undefined) readRecordsType.get(opts.type);
         else if (opts.modifiedSince !== undefined) readSinceStatement().get(opts.modifiedSince);
         else if (opts.sessionId !== undefined) readRecordsSession.get(opts.sessionId);
@@ -2397,6 +2469,8 @@ function sqliteBackendFor(store: LedgerStore): RecordBackend {
     recordWatermark: () => watermark.get()?.position ?? 0,
     readRecordPage: (after, through, limit, checkBudget) =>
       drainStatementPage(recordPage, [after, through, limit], checkBudget),
+    readRecordsTypePage: (type, after, through, limit, checkBudget) =>
+      drainStatementPage(recordTypePage, [type, after, through, limit], checkBudget),
     readRecordsSincePage: (modifiedSince, after, through, limit, checkBudget) => {
       if (after !== 0)
         return drainStatementPage(

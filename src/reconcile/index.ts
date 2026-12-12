@@ -31,8 +31,11 @@ export type {
 export {
   LOOKUP_WINDOW_MS,
   PASS_BUDGET_MS,
+  hydrateWorkPullRequestUpdates,
+  readWorkPullRequestChanges,
   readWorkPullRequestUpdates,
   reconcileWorkPullRequests,
+  workPullRequestSnapshot,
 } from "./pull-request-status/pull-requests.js";
 export {
   api,

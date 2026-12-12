@@ -6,9 +6,11 @@ import {
   encodeSpoolSessionId,
   getNote,
   readRecords,
+  readRecordsTypeAsync,
   setNote,
 } from "../../ledger/records.js";
 import { pinAgentDir } from "../../ledger/store.js";
+import type { WorkRecord } from "../../ledger/work-record.js";
 import {
   importWorkRecordsAsync,
   object,
@@ -94,6 +96,8 @@ interface DiscoveryState {
   /** Give known links first turn after pending lookups exhaust a pass, and vice versa. */
   refreshFirst?: boolean;
   running?: Promise<void>;
+  hydrating?: Promise<void>;
+  hydrated?: boolean;
 }
 
 const states = new Map<string, DiscoveryState>();
@@ -206,66 +210,82 @@ function commitKey(row: WorkPullRequestUpdate): string {
   return JSON.stringify([row.workId, row.sessionId, row.repository, row.worktree, row.sha]);
 }
 
-function readCommits(agentDir: string, state: DiscoveryState): void {
+/** Merge one persistently appended commit row, retaining the result of any newer row already read.
+ * The returned update is present only when its user-visible content changed. */
+function mergeCommitRow(state: DiscoveryState, row: WorkRecord): WorkPullRequestUpdate | undefined {
+  if (
+    row.type !== "commit" ||
+    typeof row.cwd !== "string" ||
+    typeof row.repository !== "string" ||
+    typeof row.worktree !== "string" ||
+    typeof row.sha !== "string" ||
+    !SHA.test(row.sha)
+  )
+    return undefined;
+  const commit: WorkPullRequestUpdate = {
+    workId: row.workId,
+    sessionId: row.sessionId,
+    cwd: row.cwd,
+    repository: row.repository,
+    worktree: row.worktree,
+    sha: row.sha,
+    pullRequests: [],
+  };
+
+  const key = commitKey(commit);
+  const existing = state.commits.get(key);
+  commit.recordedAt = existing?.recordedAt;
+  if (
+    timestamp(row.recordedAt) &&
+    !(Date.parse(commit.recordedAt ?? "") <= Date.parse(row.recordedAt))
+  )
+    commit.recordedAt = row.recordedAt;
+  const lookup = row.prLookup;
+  commit.prLookup = existing?.prLookup;
+  if (
+    object(lookup) &&
+    timestamp(lookup.checkedAt) &&
+    (!commit.prLookup || Date.parse(lookup.checkedAt) >= Date.parse(commit.prLookup.checkedAt))
+  ) {
+    const status = lookup.status;
+    if (status === "pending" || status === "linked" || status === "error")
+      commit.prLookup = {
+        status,
+        checkedAt: lookup.checkedAt,
+        ...(typeof lookup.error === "string" ? { error: lookup.error } : {}),
+        ...(lookup.reason === "retry" || lookup.reason === "unsupported"
+          ? { reason: lookup.reason }
+          : {}),
+      };
+  }
+  commit.pullRequests = mergePullRequests(
+    existing?.pullRequests ?? [],
+    storedPullRequests(row.pullRequests),
+  );
+  const changed =
+    !existing ||
+    existing.cwd !== commit.cwd ||
+    existing.recordedAt !== commit.recordedAt ||
+    lookupResult(existing) !== lookupResult(commit);
+  state.commits.set(key, commit);
+  return changed ? commit : undefined;
+}
+
+function readCommits(agentDir: string, state: DiscoveryState): WorkPullRequestUpdate[] {
   const started = Date.now();
   const records = readRecords(agentDir, {
     type: "commit",
     modifiedSince: state.readThrough === undefined ? undefined : state.readThrough - MTIME_SLACK_MS,
   });
+  const changed: WorkPullRequestUpdate[] = [];
   for (const row of records) {
-    if (
-      row.type !== "commit" ||
-      typeof row.cwd !== "string" ||
-      typeof row.repository !== "string" ||
-      typeof row.worktree !== "string" ||
-      typeof row.sha !== "string" ||
-      !SHA.test(row.sha)
-    )
-      continue;
-    const commit: WorkPullRequestUpdate = {
-      workId: row.workId,
-      sessionId: row.sessionId,
-      cwd: row.cwd,
-      repository: row.repository,
-      worktree: row.worktree,
-      sha: row.sha,
-      pullRequests: [],
-    };
-
-    const key = commitKey(commit);
-    const existing = state.commits.get(key);
-    commit.recordedAt = existing?.recordedAt;
-    if (
-      timestamp(row.recordedAt) &&
-      !(Date.parse(commit.recordedAt ?? "") <= Date.parse(row.recordedAt))
-    )
-      commit.recordedAt = row.recordedAt;
-    const lookup = row.prLookup;
-    commit.prLookup = existing?.prLookup;
-    if (
-      object(lookup) &&
-      timestamp(lookup.checkedAt) &&
-      (!commit.prLookup || Date.parse(lookup.checkedAt) >= Date.parse(commit.prLookup.checkedAt))
-    ) {
-      const status = lookup.status;
-      if (status === "pending" || status === "linked" || status === "error")
-        commit.prLookup = {
-          status,
-          checkedAt: lookup.checkedAt,
-          ...(typeof lookup.error === "string" ? { error: lookup.error } : {}),
-          ...(lookup.reason === "retry" || lookup.reason === "unsupported"
-            ? { reason: lookup.reason }
-            : {}),
-        };
-    }
-    commit.pullRequests = mergePullRequests(
-      existing?.pullRequests ?? [],
-      storedPullRequests(row.pullRequests),
-    );
-    state.commits.set(key, commit);
+    const merged = mergeCommitRow(state, row);
+    if (merged) changed.push(merged);
   }
   // Never advance this checkpoint after a failed or incomplete source read.
   state.readThrough = started;
+  if (!state.hydrating) state.hydrated = true;
+  return changed;
 }
 
 async function scan(
@@ -456,7 +476,53 @@ export function readWorkPullRequestUpdates(agentDir: string): WorkPullRequestUpd
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   readCommits(directory, state);
-  return [...state.commits.values()];
+  return workPullRequestSnapshot(directory);
+}
+
+/** Load the historical commit cache in small pages that let the parent's event loop handle input.
+ * Concurrent callers share one read; an aborted or failed read can be retried from scratch. */
+export function hydrateWorkPullRequestUpdates(
+  agentDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const directory = resolve(agentDir);
+  const state = discoveryState(directory);
+  if (state.hydrated) return Promise.resolve();
+  if (state.hydrating) return state.hydrating;
+  const started = Date.now();
+  const check = () => signal?.throwIfAborted();
+  const hydrating = readRecordsTypeAsync(
+    directory,
+    "commit",
+    check,
+    () => new Promise<void>((resolve) => setImmediate(resolve)),
+    ({ record }) => {
+      mergeCommitRow(state, record);
+    },
+  )
+    .then(() => {
+      // A synchronous reader may have advanced the checkpoint while this load yielded.
+      state.readThrough = Math.max(started, state.readThrough ?? 0);
+      state.hydrated = true;
+    })
+    .finally(() => {
+      state.hydrating = undefined;
+    });
+  state.hydrating = hydrating;
+  return hydrating;
+}
+
+/** Only durable changes since the previous drain; the historical load is asynchronous and explicit. */
+export function readWorkPullRequestChanges(agentDir: string): WorkPullRequestUpdate[] {
+  const directory = resolve(agentDir);
+  const state = discoveryState(directory);
+  if (!state.hydrated || state.hydrating) return [];
+  return readCommits(directory, state);
+}
+
+/** The in-memory result of the completed historical read; this function performs no I/O. */
+export function workPullRequestSnapshot(agentDir: string): WorkPullRequestUpdate[] {
+  return [...discoveryState(resolve(agentDir)).commits.values()];
 }
 
 /** The caller owns the cross-process lease; this guard also prevents overlapping in-process passes. */
@@ -469,7 +535,11 @@ export function reconcileWorkPullRequests(
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   if (!state.running)
-    state.running = scan(directory, state, signal, assertLease, onUpdate).finally(() => {
+    state.running = (async () => {
+      // The inline pass shares this process's cache and must not start a second historical scan.
+      if (state.hydrating) await state.hydrating;
+      await scan(directory, state, signal, assertLease, onUpdate);
+    })().finally(() => {
       state.running = undefined;
     });
   return state.running;

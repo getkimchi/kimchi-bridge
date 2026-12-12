@@ -27,6 +27,7 @@ it("exports the public ledger API through the package barrel", () => {
     "readWorkSummary",
     "ledgerSessionInfo",
     "readRecords",
+    "readRecordsTypeAsync",
     "readTransitionRepositories",
     "recoverDirty",
     "rebuildWork",
