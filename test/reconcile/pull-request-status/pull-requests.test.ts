@@ -2376,6 +2376,7 @@ describe("paged durable pull-request reads", () => {
     });
     await expect(hydrateWorkPullRequestUpdates(agentDir, controller.signal)).rejects.toThrow();
     expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    expect(workPullRequestSnapshot(agentDir)).toEqual([]);
     await hydrateWorkPullRequestUpdates(agentDir);
     expect(workPullRequestSnapshot(agentDir)).toHaveLength(40);
   });
@@ -2393,5 +2394,19 @@ describe("paged durable pull-request reads", () => {
     const pass = lookup();
     await Promise.all([hydration, pass]);
     expect(reads.some((opts) => opts.modifiedSince !== undefined)).toBe(true);
+  });
+
+  it("falls back to the inline pass's own read after hydration fails", async () => {
+    seed();
+    const backend = ledger.backendFor(agentDir);
+    vi.spyOn(backend, "readRecordsTypePage").mockImplementationOnce(() => {
+      throw new Error("transient read failure");
+    });
+    const hydration = hydrateWorkPullRequestUpdates(agentDir);
+    const pass = lookup();
+    await expect(hydration).rejects.toThrow("transient read failure");
+    await pass;
+    expect(updates.length).toBeGreaterThan(0);
+    expect(workPullRequestSnapshot(agentDir)).toHaveLength(1);
   });
 });

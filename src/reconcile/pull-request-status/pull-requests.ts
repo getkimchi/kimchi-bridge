@@ -17,6 +17,7 @@ import {
   workJournalFingerprint,
 } from "../work-attribution/summary.js";
 import { appendWorkRecord } from "../work-attribution.js";
+import { debugWorkAttribution } from "../work-attribution/diagnostics.js";
 import { mergePullRequestLinks as mergePullRequests, pullRequestKey } from "../../ledger/links.js";
 import { api, credential, pages, repositoryIdentity, requestJSON } from "./provider-api.js";
 import {
@@ -522,7 +523,8 @@ export function readWorkPullRequestChanges(agentDir: string): WorkPullRequestUpd
 
 /** The in-memory result of the completed historical read; this function performs no I/O. */
 export function workPullRequestSnapshot(agentDir: string): WorkPullRequestUpdate[] {
-  return [...discoveryState(resolve(agentDir)).commits.values()];
+  const state = discoveryState(resolve(agentDir));
+  return state.hydrated && !state.hydrating ? [...state.commits.values()] : [];
 }
 
 /** The caller owns the cross-process lease; this guard also prevents overlapping in-process passes. */
@@ -537,7 +539,13 @@ export function reconcileWorkPullRequests(
   if (!state.running)
     state.running = (async () => {
       // The inline pass shares this process's cache and must not start a second historical scan.
-      if (state.hydrating) await state.hydrating;
+      if (state.hydrating)
+        await state.hydrating.catch((error) => {
+          debugWorkAttribution(
+            "Pull-request history preload failed; using the pass read: %o",
+            error,
+          );
+        });
       await scan(directory, state, signal, assertLease, onUpdate);
     })().finally(() => {
       state.running = undefined;

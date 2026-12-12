@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "bun:test";
 import { createMemoryRecords } from "../../src/ledger/memory-records.js";
 import {
+  backendFor,
   closeBackends,
   readRecords,
   readRecordsTypeAsync,
@@ -153,6 +154,11 @@ it("a typed incremental read returns exactly the type scan's rows, in rowid orde
       workId: "work-2",
     }),
   );
+  expect(
+    backendFor(dir)
+      .readRecords({ type: "commit", modifiedSince: since, sessionId: "session-1" })
+      .map((row) => JSON.parse(row.body)),
+  ).toEqual(expected(seeded, { type: "commit", modifiedSince: since, sessionId: "session-1" }));
   expect(readRecords(dir, { type: "commit" })).toEqual(expected(seeded, { type: "commit" }));
   expect(readRecords(dir, { modifiedSince: since })).toEqual(
     expected(seeded, { modifiedSince: since }),
