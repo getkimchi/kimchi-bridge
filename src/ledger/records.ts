@@ -974,6 +974,16 @@ export function readTransitionRepositories(agentDir: string): string[] {
 
 /** Shared page driver: no transaction or live iterator crosses a yield, and appends beyond
  * the watermark belong to the next read. `onRecord` avoids retaining the full history. */
+function pageFrame(
+  records: PositionedRecord[],
+  through: number,
+): {
+  records: PositionedRecord[];
+  after: number;
+} {
+  return { records, after: records.length ? records[records.length - 1].position : through };
+}
+
 async function readPagedRecordsAsync<T>(
   agentDir: string,
   checkBudget: () => void,
@@ -982,7 +992,7 @@ async function readPagedRecordsAsync<T>(
     after: number,
     through: number,
     checkBudget: () => void,
-  ) => PositionedRecord[],
+  ) => { records: PositionedRecord[]; after: number },
   project: (row: StoredRecord) => T | undefined,
   stretch: () => Promise<void> = () => setImmediate(),
   onRecord?: (record: T) => void,
@@ -996,8 +1006,10 @@ async function readPagedRecordsAsync<T>(
     await stretch();
     checkBudget();
     const page = readPage(backend, after, through, checkBudget);
-    if (!page.length) break;
-    for (const row of page) {
+    after = page.after;
+    // A typed fallback may have no matches in this raw page. Its cursor still
+    // advances, so the next iteration yields before reading the next raw page.
+    for (const row of page.records) {
       checkBudget();
       const value = project(row);
       if (value !== undefined) {
@@ -1005,7 +1017,6 @@ async function readPagedRecordsAsync<T>(
         else records.push(value);
       }
     }
-    after = page[page.length - 1].position;
   }
   checkBudget();
   return records;
@@ -1020,7 +1031,8 @@ export function readStoredRecordsAsync(
   return readPagedRecordsAsync(
     agentDir,
     checkBudget,
-    (backend, after, through, check) => backend.readRecordPage(after, through, 128, check),
+    (backend, after, through, check) =>
+      pageFrame(backend.readRecordPage(after, through, 128, check), through),
     (row) => row,
     stretch,
   );
@@ -1081,7 +1093,8 @@ export function readRecordsAsync(
   return readPagedRecordsAsync(
     agentDir,
     checkBudget,
-    (backend, after, through, check) => backend.readRecordPage(after, through, 128, check),
+    (backend, after, through, check) =>
+      pageFrame(backend.readRecordPage(after, through, 128, check), through),
     windowedRow,
     stretch,
   );
@@ -1117,18 +1130,11 @@ export function readRecordsTypeAsync(
     checkBudget,
     (backend, after, through, check) => {
       if (backend.readRecordsTypePage)
-        return backend.readRecordsTypePage(type, after, through, 32, check);
-      // An older backend has no typed pager. Advance over raw pages until a match exists,
-      // preserving the global rowid cursor and the 32-row yield bound.
-      let cursor = after;
-      while (cursor < through) {
-        const page = backend.readRecordPage(cursor, through, 32, check);
-        if (!page.length) return [];
-        cursor = page[page.length - 1].position;
-        const typed = page.filter((row) => row.type === type);
-        if (typed.length) return typed;
-      }
-      return [];
+        return pageFrame(backend.readRecordsTypePage(type, after, through, 32, check), through);
+      // Older backends filter one raw page here; an empty result still advances
+      // its global rowid cursor and yields before the next raw page.
+      const raw = pageFrame(backend.readRecordPage(after, through, 32, check), through);
+      return { ...raw, records: raw.records.filter((row) => row.type === type) };
     },
     windowedRow,
     stretch,
@@ -1148,7 +1154,7 @@ export function readRecordsSinceAsync(
     agentDir,
     checkBudget,
     (backend, after, through, check) =>
-      backend.readRecordsSincePage(modifiedSince, after, through, 128, check),
+      pageFrame(backend.readRecordsSincePage(modifiedSince, after, through, 128, check), through),
     windowedRow,
     stretch,
   );
