@@ -10,6 +10,7 @@ import {
   importBatchInTx,
   type ImportEntry,
   type RecordBackend,
+  readRecordsTypeAsync,
   readWorkHead,
   useBackendFactory,
 } from "../../src/ledger/records.js";
@@ -48,7 +49,7 @@ const entry = (requestId: string): ImportEntry => ({
 
 /** The RecordBackend surface as round 6 defined it: every required member present, the two
  *  later additions absent. */
-type RoundSixBackend = Omit<RecordBackend, "hasDirty" | "headBodyBytes">;
+type RoundSixBackend = Omit<RecordBackend, "hasDirty" | "headBodyBytes" | "readRecordsTypePage">;
 
 /** Strips the two post-round-6 members from a backend, exactly as a round-6 implementation
  *  would be missing them. */
@@ -56,6 +57,7 @@ function roundSixShape(backend: RecordBackend): RoundSixBackend {
   const stripped: RecordBackend = { ...backend };
   delete stripped.hasDirty;
   delete stripped.headBodyBytes;
+  delete stripped.readRecordsTypePage;
   return stripped;
 }
 
@@ -71,7 +73,7 @@ describe("round-6 shaped backends stay valid RecordBackends", () => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  it("a backend without hasDirty and headBodyBytes captures, imports and reads", () => {
+  it("a backend without hasDirty and headBodyBytes captures, imports and reads", async () => {
     const dir = agentDir();
     dirs.push(dir);
     const roundSix = roundSixShape(createMemoryRecords());
@@ -96,5 +98,7 @@ describe("round-6 shaped backends stay valid RecordBackends", () => {
     expect(repaired?.logs.requests?.rows).toBe(2);
     expect(asContract.dirtyWorks()).toEqual([]);
     expect(backendFor(dir)).toBe(asContract);
+    const typed = await readRecordsTypeAsync(dir, "request", () => {});
+    expect(typed.map(({ record }) => record.requestId).sort()).toEqual(["req-1", "req-2"]);
   });
 });

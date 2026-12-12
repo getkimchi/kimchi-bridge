@@ -236,8 +236,9 @@ export interface RecordBackend {
     limit: number,
     checkBudget?: () => void,
   ): PositionedRecord[];
-  /** Pages one record type in global rowid order within a pinned watermark. */
-  readRecordsTypePage(
+  /** Pages one record type in global rowid order within a pinned watermark. OPTIONAL:
+   * older backends use readRecordPage with the same cursor plus an in-memory type filter. */
+  readRecordsTypePage?(
     type: string,
     after: number,
     through: number,
@@ -971,12 +972,20 @@ export function readTransitionRepositories(agentDir: string): string[] {
   return backendFor(agentDir).readTransitionRepositories();
 }
 
-/** No transaction or live iterator crosses a yield; appends beyond the watermark belong to the next read. */
-async function readRecordPrefixAsync<T>(
+/** Shared page driver: no transaction or live iterator crosses a yield, and appends beyond
+ * the watermark belong to the next read. `onRecord` avoids retaining the full history. */
+async function readPagedRecordsAsync<T>(
   agentDir: string,
   checkBudget: () => void,
+  readPage: (
+    backend: RecordBackend,
+    after: number,
+    through: number,
+    checkBudget: () => void,
+  ) => PositionedRecord[],
   project: (row: StoredRecord) => T | undefined,
   stretch: () => Promise<void> = () => setImmediate(),
+  onRecord?: (record: T) => void,
 ): Promise<T[]> {
   checkBudget();
   const backend = backendFor(agentDir);
@@ -986,12 +995,15 @@ async function readRecordPrefixAsync<T>(
   while (after < through) {
     await stretch();
     checkBudget();
-    const page = backend.readRecordPage(after, through, 128, checkBudget);
+    const page = readPage(backend, after, through, checkBudget);
     if (!page.length) break;
     for (const row of page) {
       checkBudget();
       const value = project(row);
-      if (value !== undefined) records.push(value);
+      if (value !== undefined) {
+        if (onRecord) onRecord(value);
+        else records.push(value);
+      }
     }
     after = page[page.length - 1].position;
   }
@@ -1005,7 +1017,13 @@ export function readStoredRecordsAsync(
   checkBudget: () => void,
   stretch?: () => Promise<void>,
 ): Promise<StoredRecord[]> {
-  return readRecordPrefixAsync(agentDir, checkBudget, (row) => row, stretch);
+  return readPagedRecordsAsync(
+    agentDir,
+    checkBudget,
+    (backend, after, through, check) => backend.readRecordPage(after, through, 128, check),
+    (row) => row,
+    stretch,
+  );
 }
 
 /**
@@ -1060,7 +1078,13 @@ export function readRecordsAsync(
   checkBudget: () => void,
   stretch?: () => Promise<void>,
 ): Promise<WindowedRecord[]> {
-  return readRecordPrefixAsync(agentDir, checkBudget, windowedRow, stretch);
+  return readPagedRecordsAsync(
+    agentDir,
+    checkBudget,
+    (backend, after, through, check) => backend.readRecordPage(after, through, 128, check),
+    windowedRow,
+    stretch,
+  );
 }
 
 /** A ledger row with its fixed-size identity anchors: the parsed record, its content hash (the
@@ -1081,64 +1105,53 @@ export function readRecordsSincePageSql(first: boolean): string {
 
 /** One record type, read in small pages and parsed per page so a cold historical load can yield to
  * the UI loop. `onRecord` avoids retaining the full history; without it the anchored rows are returned. */
-export async function readRecordsTypeAsync(
+export function readRecordsTypeAsync(
   agentDir: string,
   type: WorkRecord["type"],
   checkBudget: () => void,
   stretch: () => Promise<void> = () => setImmediate(),
   onRecord?: (record: WindowedRecord) => void,
 ): Promise<WindowedRecord[]> {
-  checkBudget();
-  const backend = backendFor(agentDir);
-  const through = backend.recordWatermark();
-  const records: WindowedRecord[] = [];
-  let after = 0;
-  while (after < through) {
-    await stretch();
-    checkBudget();
-    const page = backend.readRecordsTypePage(type, after, through, 32, checkBudget);
-    if (!page.length) break;
-    for (const row of page) {
-      checkBudget();
-      const anchored = windowedRow(row);
-      if (anchored !== undefined) {
-        if (onRecord) onRecord(anchored);
-        else records.push(anchored);
+  return readPagedRecordsAsync(
+    agentDir,
+    checkBudget,
+    (backend, after, through, check) => {
+      if (backend.readRecordsTypePage)
+        return backend.readRecordsTypePage(type, after, through, 32, check);
+      // An older backend has no typed pager. Advance over raw pages until a match exists,
+      // preserving the global rowid cursor and the 32-row yield bound.
+      let cursor = after;
+      while (cursor < through) {
+        const page = backend.readRecordPage(cursor, through, 32, check);
+        if (!page.length) return [];
+        cursor = page[page.length - 1].position;
+        const typed = page.filter((row) => row.type === type);
+        if (typed.length) return typed;
       }
-    }
-    after = page[page.length - 1].position;
-  }
-  checkBudget();
-  return records;
+      return [];
+    },
+    windowedRow,
+    stretch,
+    onRecord,
+  );
 }
 
 /** The incremental window (imported_at >= modifiedSince), paged rowid-cursored for a caller driving
  * the UI loop; appends beyond the pinned watermark belong to the next read, as with the prefix reader. */
-export async function readRecordsSinceAsync(
+export function readRecordsSinceAsync(
   agentDir: string,
   modifiedSince: number,
   checkBudget: () => void,
   stretch: () => Promise<void> = () => setImmediate(),
 ): Promise<WindowedRecord[]> {
-  checkBudget();
-  const backend = backendFor(agentDir);
-  const through = backend.recordWatermark();
-  const records: WindowedRecord[] = [];
-  let after = 0;
-  for (;;) {
-    await stretch();
-    checkBudget();
-    const page = backend.readRecordsSincePage(modifiedSince, after, through, 128, checkBudget);
-    if (!page.length) break;
-    for (const row of page) {
-      checkBudget();
-      const anchored = windowedRow(row);
-      if (anchored !== undefined) records.push(anchored);
-    }
-    after = page[page.length - 1].position;
-  }
-  checkBudget();
-  return records;
+  return readPagedRecordsAsync(
+    agentDir,
+    checkBudget,
+    (backend, after, through, check) =>
+      backend.readRecordsSincePage(modifiedSince, after, through, 128, check),
+    windowedRow,
+    stretch,
+  );
 }
 
 /** Changes whenever new records exist; capture-skip logic only needs that much honesty. */

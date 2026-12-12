@@ -77,7 +77,12 @@ function body(index: number, type: WorkRecord["type"]): WorkRecord {
   };
 }
 
-function seed(dir: string, count = 300): Seeded {
+function seed(dir: string, count = 300, randomSeed = 1): Seeded {
+  let randomState = randomSeed >>> 0 || 1;
+  const random = () => {
+    randomState = (Math.imul(randomState, 1_664_525) + 1_013_904_223) >>> 0;
+    return randomState;
+  };
   const store = openStore(dir);
   const bodies: WorkRecord[] = [];
   const importedAt: number[] = [];
@@ -88,10 +93,11 @@ function seed(dir: string, count = 300): Seeded {
     );
     store.tx(() => {
       for (let index = 0; index < count; index++) {
-        const type = types[index % types.length];
+        const type = types[random() % types.length];
         const record = body(index, type);
-        // Non-monotonic times catch implementations that confuse rowid order with import order.
-        const imported = 1_000 * (index % 7);
+        // Seeded shapes cover non-monotonic import times interleaved with rowid order, with
+        // one guaranteed equality boundary for the test's modifiedSince value.
+        const imported = index === 0 ? 3000 : random() % 7000;
         insert.run(
           `hash-${index}`,
           type,
@@ -135,34 +141,36 @@ function expected(
 }
 
 it("a typed incremental read returns exactly the type scan's rows, in rowid order", () => {
-  const dir = agentDir();
-  const seeded = seed(dir);
-  const since = 3000; // Includes rows exactly on the boundary.
-  expect(readRecords(dir, { type: "commit", modifiedSince: since })).toEqual(
-    expected(seeded, { type: "commit", modifiedSince: since }),
-  );
-  expect(
-    readRecords(dir, {
-      type: "commit",
-      modifiedSince: since,
-      workId: "work-2",
-    }),
-  ).toEqual(
-    expected(seeded, {
-      type: "commit",
-      modifiedSince: since,
-      workId: "work-2",
-    }),
-  );
-  expect(
-    backendFor(dir)
-      .readRecords({ type: "commit", modifiedSince: since, sessionId: "session-1" })
-      .map((row) => JSON.parse(row.body)),
-  ).toEqual(expected(seeded, { type: "commit", modifiedSince: since, sessionId: "session-1" }));
-  expect(readRecords(dir, { type: "commit" })).toEqual(expected(seeded, { type: "commit" }));
-  expect(readRecords(dir, { modifiedSince: since })).toEqual(
-    expected(seeded, { modifiedSince: since }),
-  );
+  for (const randomSeed of [1, 17, 91]) {
+    const dir = agentDir();
+    const seeded = seed(dir, 300, randomSeed);
+    const since = 3000; // Includes rows exactly on the boundary.
+    expect(readRecords(dir, { type: "commit", modifiedSince: since })).toEqual(
+      expected(seeded, { type: "commit", modifiedSince: since }),
+    );
+    expect(
+      readRecords(dir, {
+        type: "commit",
+        modifiedSince: since,
+        workId: "work-2",
+      }),
+    ).toEqual(
+      expected(seeded, {
+        type: "commit",
+        modifiedSince: since,
+        workId: "work-2",
+      }),
+    );
+    expect(
+      backendFor(dir)
+        .readRecords({ type: "commit", modifiedSince: since, sessionId: "session-1" })
+        .map((row) => JSON.parse(row.body)),
+    ).toEqual(expected(seeded, { type: "commit", modifiedSince: since, sessionId: "session-1" }));
+    expect(readRecords(dir, { type: "commit" })).toEqual(expected(seeded, { type: "commit" }));
+    expect(readRecords(dir, { modifiedSince: since })).toEqual(
+      expected(seeded, { modifiedSince: since }),
+    );
+  }
 });
 
 it("the typed incremental statement uses the import-time index", () => {

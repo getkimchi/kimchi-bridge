@@ -2344,6 +2344,30 @@ describe("paged durable pull-request reads", () => {
     await hydration;
   });
 
+  it("hands a row appended between hydration pages to the next change read", async () => {
+    for (let index = 0; index < 40; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const lateSha = "f".repeat(40);
+    const backend = ledger.backendFor(agentDir);
+    const typedPager = backend.readRecordsTypePage;
+    if (!typedPager) throw new Error("typed pager missing from the current backend");
+    const original = typedPager.bind(backend);
+    let appended = false;
+    vi.spyOn(backend, "readRecordsTypePage").mockImplementation((...args) => {
+      const page = original(...args);
+      if (!appended) {
+        appended = true;
+        seed({ sha: lateSha });
+      }
+      return page;
+    });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(workPullRequestSnapshot(agentDir).some((row) => row.sha === lateSha)).toBe(false);
+    const changed = readWorkPullRequestChanges(agentDir);
+    expect(changed.map((row) => row.sha)).toEqual([lateSha]);
+    expect(workPullRequestSnapshot(agentDir)).toHaveLength(41);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+  });
+
   it("delivers only the changed commit after a durable lookup append", async () => {
     seed({ recordedAt: "2026-10-01T12:00:00Z" });
     await hydrateWorkPullRequestUpdates(agentDir);
@@ -2375,7 +2399,9 @@ describe("paged durable pull-request reads", () => {
     for (let index = 0; index < 40; index++) seed({ sha: index.toString(16).padStart(40, "0") });
     const controller = new AbortController();
     const backend = ledger.backendFor(agentDir);
-    const original = backend.readRecordsTypePage.bind(backend);
+    const typedPager = backend.readRecordsTypePage;
+    if (!typedPager) throw new Error("typed pager missing from the current backend");
+    const original = typedPager.bind(backend);
     vi.spyOn(backend, "readRecordsTypePage").mockImplementation((...args) => {
       const page = original(...args);
       controller.abort();
