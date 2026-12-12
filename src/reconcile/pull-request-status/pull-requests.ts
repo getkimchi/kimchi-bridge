@@ -267,7 +267,8 @@ function mergeCommitRow(state: DiscoveryState, row: WorkRecord): WorkPullRequest
     !existing ||
     existing.cwd !== commit.cwd ||
     existing.recordedAt !== commit.recordedAt ||
-    lookupResult(existing) !== lookupResult(commit);
+    lookupResult(existing) !== lookupResult(commit) ||
+    JSON.stringify(existing.pullRequests) !== JSON.stringify(commit.pullRequests);
   state.commits.set(key, commit);
   return changed ? commit : undefined;
 }
@@ -529,6 +530,27 @@ export function workPullRequestSnapshot(agentDir: string): WorkPullRequestUpdate
   return state.hydrated && !state.hydrating ? [...state.commits.values()] : [];
 }
 
+/** A shared hydration belongs to its original caller. Another pass's abort must stop its
+ * own wait without cancelling that hydration or delaying its bounded unwind behind it. */
+async function waitForHydration(state: DiscoveryState, signal: AbortSignal): Promise<void> {
+  if (!state.hydrating) return;
+  signal.throwIfAborted();
+  const hydrated = state.hydrating.catch((error) => {
+    debugWorkAttribution("Pull-request history preload failed; using the pass read: %o", error);
+  });
+  let aborted = () => {};
+  const canceled = new Promise<void>((resolve) => {
+    aborted = resolve;
+    signal.addEventListener("abort", aborted, { once: true });
+  });
+  try {
+    await Promise.race([hydrated, canceled]);
+  } finally {
+    signal.removeEventListener("abort", aborted);
+  }
+  signal.throwIfAborted();
+}
+
 /** The caller owns the cross-process lease; this guard also prevents overlapping in-process passes. */
 export function reconcileWorkPullRequests(
   agentDir: string,
@@ -541,13 +563,7 @@ export function reconcileWorkPullRequests(
   if (!state.running)
     state.running = (async () => {
       // The inline pass shares this process's cache and must not start a second historical scan.
-      if (state.hydrating)
-        await state.hydrating.catch((error) => {
-          debugWorkAttribution(
-            "Pull-request history preload failed; using the pass read: %o",
-            error,
-          );
-        });
+      await waitForHydration(state, signal);
       await scan(directory, state, signal, assertLease, onUpdate);
     })().finally(() => {
       state.running = undefined;

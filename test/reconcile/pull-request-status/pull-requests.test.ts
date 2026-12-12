@@ -2383,6 +2383,24 @@ describe("paged durable pull-request reads", () => {
     expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
   });
 
+  it("delivers a PR-list change even when the lookup metadata repeats", async () => {
+    seed({
+      recordedAt: "2026-10-01T12:00:00Z",
+      prLookup: { status: "linked", checkedAt: "2026-10-01T12:00:00Z" },
+      pullRequests: [stored()],
+    });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    seed({
+      recordedAt: "2026-10-01T12:00:00Z",
+      prLookup: { status: "linked", checkedAt: "2026-10-01T12:00:00Z" },
+      pullRequests: [stored("github", { checkedAt: "2026-10-01T13:00:00Z" })],
+    });
+    const changed = readWorkPullRequestChanges(agentDir);
+    expect(changed).toHaveLength(1);
+    expect(changed[0].pullRequests[0].checkedAt).toBe("2026-10-01T13:00:00Z");
+  });
+
   it("shares one hydration between concurrent callers", async () => {
     seed();
     const backend = ledger.backendFor(agentDir);
@@ -2427,6 +2445,24 @@ describe("paged durable pull-request reads", () => {
     const pass = lookup();
     await Promise.all([hydration, pass]);
     expect(reads.some((opts) => opts.modifiedSince !== undefined)).toBe(true);
+  });
+
+  it("stops waiting for hydration when the inline pass's own signal aborts", async () => {
+    for (let index = 0; index < 80; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const backend = ledger.backendFor(agentDir);
+    const pages = vi.spyOn(backend, "readRecordsTypePage");
+    const hydration = hydrateWorkPullRequestUpdates(agentDir);
+    const controller = new AbortController();
+    const pass = reconcileWorkPullRequests(
+      agentDir,
+      controller.signal,
+      () => {},
+      () => {},
+    );
+    controller.abort();
+    await expect(pass).rejects.toThrow();
+    expect(pages).not.toHaveBeenCalled();
+    await hydration;
   });
 
   it("falls back to the inline pass's own read after hydration fails", async () => {
