@@ -477,7 +477,9 @@ export function readWorkPullRequestUpdates(agentDir: string): WorkPullRequestUpd
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   readCommits(directory, state);
-  return workPullRequestSnapshot(directory);
+  // This synchronous caller has just completed its own historical read, even if an
+  // independent hydration is still merging its pages.
+  return [...state.commits.values()];
 }
 
 /** Load the historical commit cache in small pages that let the parent's event loop handle input.

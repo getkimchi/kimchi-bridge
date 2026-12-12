@@ -2337,6 +2337,13 @@ describe("paged durable pull-request reads", () => {
     expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
   });
 
+  it("keeps the legacy full read complete during an in-flight hydration", async () => {
+    for (let index = 0; index < 80; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const hydration = hydrateWorkPullRequestUpdates(agentDir);
+    expect(readWorkPullRequestUpdates(agentDir)).toHaveLength(80);
+    await hydration;
+  });
+
   it("delivers only the changed commit after a durable lookup append", async () => {
     seed({ recordedAt: "2026-10-01T12:00:00Z" });
     await hydrateWorkPullRequestUpdates(agentDir);
