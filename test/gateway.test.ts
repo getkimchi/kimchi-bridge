@@ -26,6 +26,7 @@ import {
   rewriteClaudeDesktopConfig,
   runDaemon,
   saveGatewayState,
+  setupClaudeDesktop,
   status,
   stop,
   writeClaudeDesktopConfig,
@@ -676,13 +677,16 @@ test("gateway setup enrolls Desktop once, refreshes the pinned catalog, renews a
     await enable(signIn, undefined, null, setup);
     expect(acquired).toBe(1);
     expect(profile().inferenceModels.map(({ name }: { name: string }) => name)).toEqual(catalog);
-    await enable(signIn, undefined, null, { ...setup, renew: true });
+    const cliPaths = [claudeSettingsPath(), codexConfigPath(), codexCatalogPath()];
+    const cliContents = cliPaths.map((path) => readFileSync(path, "utf8"));
+    await setupClaudeDesktop({ ...setup, renew: true });
+    expect(cliPaths.map((path) => readFileSync(path, "utf8"))).toEqual(cliContents);
     const refreshed = loadGatewayState().desktopSubscription!;
     expect(acquired).toBe(2);
     expect(refreshed.localKey).toBe(first.localKey);
     expect(auth.has(first.credentialId)).toBe(false);
     await expect(
-      enable(signIn, undefined, null, {
+      setupClaudeDesktop({
         ...setup,
         renew: true,
         acquire: async () => {
@@ -710,6 +714,7 @@ test("gateway setup enrolls Desktop once, refreshes the pinned catalog, renews a
     const headers = { authorization: `Bearer ${refreshed.localKey}` };
     const listed = await fetch(`${base}/v1/models`, { headers });
     expect(profile().inferenceGatewayBaseUrl).toBe(base);
+    expect(cliPaths.map((path) => readFileSync(path, "utf8"))).toEqual(cliContents);
     expect((await listed.json()).data.map(({ id }: { id: string }) => id)).toEqual(catalog);
     const request = await fetch(`${base}/v1/messages`, {
       method: "POST",
@@ -734,6 +739,69 @@ test("gateway setup enrolls Desktop once, refreshes the pinned catalog, renews a
   expect(
     JSON.parse(readFileSync(join(main, "claude_desktop_config.json"), "utf8")).deploymentMode,
   ).toBeUndefined();
+});
+
+test("Desktop-only setup works with just the subscription catalog and preserves CLI files on rollback", async () => {
+  desktopInstalled();
+  kimchiKey("castai_v1_desktop-fixture");
+  const cliPaths = [claudeSettingsPath(), codexConfigPath(), codexCatalogPath()];
+  const cliContents = [
+    JSON.stringify({
+      env: { ANTHROPIC_AUTH_TOKEN: "kimchi-gateway", ANTHROPIC_MODEL: "personal" },
+    }),
+    'model_provider = "personal"\n',
+    JSON.stringify({ models: [{ slug: "personal" }] }),
+  ];
+  for (const [index, path] of cliPaths.entries()) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, cliContents[index]);
+  }
+  const auth = new Map<string, string>();
+  const store: DesktopTokenStore = {
+    get: async (id) => auth.get(id),
+    save: async (id, token) => void auth.set(id, token),
+    remove: async (id) => void auth.delete(id),
+  };
+  const loadModels = async () => [
+    { type: "model" as const, id: sonnet[0].slug, display_name: "Sonnet" },
+  ];
+  let acquired = 0;
+  const setup = {
+    renew: false,
+    store,
+    loadModels,
+    acquire: async () => {
+      acquired++;
+      return "sk-ant-oat01-desktop-only-fixture";
+    },
+  };
+  // The targeted path must not fetch the shared model feed or rewrite an existing CLI configuration.
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.hostname !== "127.0.0.1") throw new Error("unexpected upstream fetch");
+      return originalFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+  try {
+    await expect(setupClaudeDesktop({ ...setup, loadModels: async () => [] })).rejects.toThrow(
+      "access to the subscription catalog",
+    );
+    expect(loadGatewayState().enabled).toBeUndefined();
+    await setupClaudeDesktop(setup);
+    await setupClaudeDesktop(setup);
+    expect(acquired).toBe(1);
+    expect(loadGatewayState().cliSetup).toBe("none");
+    ensureClaudeAutoMode();
+    expect(cliPaths.map((path) => readFileSync(path, "utf8"))).toEqual(cliContents);
+    await disable(undefined, store);
+    expect(auth.size).toBe(0);
+    expect(cliPaths.map((path) => readFileSync(path, "utf8"))).toEqual(cliContents);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("without a Claude model enable leaves Claude Desktop as it was", async () => {

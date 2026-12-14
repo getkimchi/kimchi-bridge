@@ -79,9 +79,10 @@ When setup finishes, quit and reopen Claude Desktop. Its picker uses the
 `teams-test` and disables provider and model fallback.
 
 The bridge stores the Claude token in macOS Keychain and reuses it on later
-runs. Setup refreshes the model list each time. Anthropic documents a one-year
-token lifetime. If the token expires or you revoke it, renew it with
-`kimchi-bridge gateway enable --renew-claude-desktop-token`. To restore the original
+runs. On macOS, `kimchi bridge setup claude-desktop` sets up Desktop or refreshes
+its model picker independently. Anthropic documents a one-year token lifetime.
+To replace the token or switch workspaces, run
+`kimchi bridge setup claude-desktop --reauthorize`. To restore the original
 Desktop profile and remove the saved token, run `kimchi-bridge gateway disable`
 and restart Desktop.
 

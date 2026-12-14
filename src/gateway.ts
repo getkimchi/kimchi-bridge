@@ -83,6 +83,8 @@ export interface GatewayState {
   region?: string;
   organizationId?: string;
   desktopSubscription?: DesktopSubscription;
+  /** Targeted Desktop setup preserves CLI settings on daemon startup. "none" also skips CLI rollback. */
+  cliSetup?: "none" | "preserve";
   /** Pre-existing CLI values `enable` overwrote, so `disable` can restore them. */
   previous?: {
     claude?: Record<string, string | null>;
@@ -276,7 +278,7 @@ function writeClaudeConfig(
 /** Gives Claude Code's auto-mode setting to a gateway enabled before it existed; disable removes it again. */
 export function ensureClaudeAutoMode(): void {
   const state = loadGatewayState();
-  if (state.enabled !== true || state.mode !== "proxy") return;
+  if (state.enabled !== true || state.mode !== "proxy" || state.cliSetup === "none") return;
   const path = claudeSettingsPath();
   const settings = readJsonFile(path);
   const env =
@@ -1218,7 +1220,8 @@ export async function ensure(): Promise<
     // Another caller is spawning the daemon; wait for it to come up.
     for (let i = 0; i < 30; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      if ((await health(port)).ok) return "running";
+      const current = loadGatewayState();
+      if ((await health(current.cliSetup ? (current.port ?? port) : port)).ok) return "running";
     }
     return "started";
   }
@@ -1227,7 +1230,8 @@ export async function ensure(): Promise<
     spawnDaemon();
     for (let i = 0; i < 50; i++) {
       await new Promise((resolve) => setTimeout(resolve, 100));
-      if ((await health(port)).ok) return "started";
+      const current = loadGatewayState();
+      if ((await health(current.cliSetup ? (current.port ?? port) : port)).ok) return "started";
     }
     throw new Error("the gateway proxy did not come up; check gateway.log");
   } finally {
@@ -1623,7 +1627,7 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
     region: target.region,
     organizationId: target.organizationId,
   });
-  if (port !== preferred) {
+  if (port !== preferred && !state.cliSetup) {
     // The persisted port moved; repoint the CLI configs so new sessions follow.
     try {
       writeClaudeConfig(`http://127.0.0.1:${port}/anthropic`, PROXY_PLACEHOLDER);
@@ -1637,14 +1641,16 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
   } catch (error) {
     log(`Claude Desktop config rewrite failed: ${(error as Error).message}`);
   }
-  try {
-    const credential = loadCredential();
-    await refreshClaudeModelEnv(
-      target.llmBase,
-      credential ? gatewayHeaders(await ensureFresh()) : keyHeaders(kimchiSignIn()),
-    );
-  } catch (error) {
-    log(`Claude Code model env refresh failed: ${(error as Error).message}`);
+  if (!state.cliSetup) {
+    try {
+      const credential = loadCredential();
+      await refreshClaudeModelEnv(
+        target.llmBase,
+        credential ? gatewayHeaders(await ensureFresh()) : keyHeaders(kimchiSignIn()),
+      );
+    } catch (error) {
+      log(`Claude Code model env refresh failed: ${(error as Error).message}`);
+    }
   }
   log(`gateway proxy listening on 127.0.0.1:${port} -> ${target.llmBase}`);
   // Poll for disable while running; SIGTERM also exits (default handler).
@@ -1684,6 +1690,135 @@ function lockGatewaySetup(): Disposable {
   const lock = lockSync(join(stateRoot(), "gateway-setup.lock"));
   if (!lock) throw new Error("Another Kimchi gateway setup or disable is running.");
   return { [Symbol.dispose]: () => lock.close() };
+}
+
+interface DesktopChange {
+  snapshot: Desktop3pPrevious;
+  original: Desktop3pPrevious;
+  subscription?: DesktopSubscription;
+}
+
+async function configureDesktop(
+  state: GatewayState,
+  port: number,
+  models: readonly GatewayModel[] | undefined,
+  setup?: DesktopSetup,
+): Promise<DesktopChange | undefined> {
+  const required = models === undefined;
+  if (!claudeDesktopAppData()) {
+    if (required) throw new Error("Open Claude Desktop once before setting it up with Kimchi.");
+    return;
+  }
+  let subscription = state.desktopSubscription;
+  if (setup) {
+    const saved = kimchiSignIn();
+    if (llmBaseFor(saved.apiUrl) === DESKTOP_OAUTH_UPSTREAM) {
+      subscription = await prepareDesktopSubscription({
+        ...setup,
+        previous: subscription,
+        kimchiKey: saved.token ?? "",
+      });
+    } else if (required) {
+      throw new Error("Claude Desktop subscription setup requires llm.kimchi.dev.");
+    }
+  }
+  if (required && !subscription)
+    throw new Error(
+      "Claude Desktop setup requires a saved Kimchi API key with access to the subscription catalog.",
+    );
+
+  // Keep the first snapshot across re-enables so disable restores the original profile.
+  const original = desktopShowsOwnEntry() ? state.previous?.claudeDesktop : undefined;
+  try {
+    const snapshot = writeClaudeDesktopConfig(
+      desktopBaseUrl(port, subscription),
+      subscription?.models.map(({ id }) => ({ slug: id })) ?? models ?? [],
+      subscription ? { name: DESKTOP_LIBRARY_ENTRY, apiKey: subscription.localKey } : undefined,
+    );
+    if (snapshot) return { snapshot, original: original ?? snapshot, subscription };
+    if (required || subscription) throw new Error("Claude Desktop profile could not be written.");
+  } catch (error) {
+    if (subscription && subscription.credentialId !== state.desktopSubscription?.credentialId)
+      await setup?.store.remove(subscription.credentialId).catch(() => {});
+    throw error;
+  }
+}
+
+async function saveDesktopSetup(
+  next: GatewayState,
+  previous: GatewayState,
+  change: DesktopChange | undefined,
+  store: DesktopTokenStore | undefined,
+  onMessage?: (message: string) => void,
+): Promise<void> {
+  const oldId = previous.desktopSubscription?.credentialId;
+  const newId = change?.subscription?.credentialId;
+  try {
+    saveGatewayState(next);
+  } catch (error) {
+    if (change) restoreClaudeDesktopConfig(change.snapshot);
+    if (newId && newId !== oldId) await store?.remove(newId).catch(() => {});
+    throw error;
+  }
+  if (change && oldId && oldId !== newId)
+    await store?.remove(oldId).catch(() => {
+      onMessage?.("The previous subscription token could not be removed from macOS Keychain.");
+    });
+}
+
+async function startEnabledGateway(
+  state: GatewayState,
+): Promise<Pick<EnableResult, "daemon" | "service">> {
+  const port = gatewayPort(state);
+  if (process.env.KIMCHI_BRIDGE_DAEMON === "0")
+    return { daemon: (await health(port)).ok ? "running" : "off", service: null };
+  if (state.desktopSubscription) {
+    const current = await health(port);
+    if (current.ok && !current.desktopSubscription) {
+      stop();
+      for (let i = 0; i < 30 && (await health(port)).ok; i++)
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      if ((await health(port)).ok)
+        throw new Error("The old gateway is still running. Stop it and rerun setup.");
+    }
+  }
+  const outcome = await ensure();
+  const daemon = outcome === "running" || outcome === "started" ? outcome : "off";
+  if (state.cliSetup && (daemon === "off" || !(await health(loadGatewayState().port ?? port)).ok))
+    throw new Error("The Claude Desktop gateway did not start. Check gateway.log and rerun setup.");
+  return { daemon, service: installService(serviceEntry()) };
+}
+
+function reportDesktopSetup(
+  subscription: DesktopSubscription,
+  onMessage?: (message: string) => void,
+) {
+  onMessage?.(
+    `Claude Desktop is pinned to the subscription provider with ${subscription.models.length} models and fallback disabled. Quit and reopen Claude Desktop.`,
+  );
+}
+
+export async function setupClaudeDesktop(
+  setup: DesktopSetup,
+  onMessage?: (message: string) => void,
+): Promise<void> {
+  using _lock = lockGatewaySetup();
+  const previous = loadGatewayState();
+  const port = gatewayPort(previous);
+  const change = await configureDesktop(previous, port, undefined, setup);
+  if (!change?.subscription) throw new Error("Claude Desktop subscription setup did not complete.");
+  const state: GatewayState = {
+    ...previous,
+    enabled: true,
+    mode: "proxy",
+    port,
+    cliSetup: previous.enabled && previous.cliSetup !== "none" ? "preserve" : "none",
+    desktopSubscription: change.subscription,
+    previous: { ...previous.previous, claudeDesktop: change.original },
+  };
+  await saveDesktopSetup(state, previous, change, setup.store, onMessage);
+  await startEnabledGateway(state);
+  reportDesktopSetup(change.subscription, onMessage);
 }
 
 /**
@@ -1759,54 +1894,17 @@ export async function enable(
     models,
     subscriptionAvailable,
   });
-  // Claude Desktop ignores the CLI settings, so it is switched into its
-  // third-party mode pointing at the same proxy; null when it is not installed
-  // or its config cannot be written, which never blocks the CLI wiring.
-  // Read before the write: afterwards the desktop always shows the bridge's
-  // entry, so only this earlier look tells a re-enable over the bridge's own
-  // wiring from a first enable.
-  const desktopOurs = desktopShowsOwnEntry();
-  let desktopPrevious: Desktop3pPrevious | null = null;
-  let desktopSubscription = previousState.desktopSubscription;
-  let desktopSetupError: string | undefined;
-  if (desktopSetup && claudeDesktopAppData()) {
-    try {
-      const saved = kimchiSignIn();
-      const eligible =
-        llmBase === DESKTOP_OAUTH_UPSTREAM && llmBaseFor(saved.apiUrl) === DESKTOP_OAUTH_UPSTREAM;
-      if (eligible) {
-        desktopSubscription = await prepareDesktopSubscription({
-          ...desktopSetup,
-          previous: desktopSubscription,
-          kimchiKey: saved.token ?? "",
-        });
-      } else if (desktopSetup.renew) {
-        throw new Error("Desktop subscription mode requires llm.kimchi.dev.");
-      }
-    } catch (error) {
-      desktopSetupError = (error as Error).message;
-    }
-  }
+  // Desktop setup is best-effort while wiring the CLIs. An authorization failure leaves the existing profile.
+  let desktop: DesktopChange | undefined;
   try {
-    if (!desktopSetupError)
-      desktopPrevious = writeClaudeDesktopConfig(
-        desktopBaseUrl(port, desktopSubscription),
-        desktopSubscription?.models.map(({ id }) => ({ slug: id })) ?? models,
-        desktopSubscription
-          ? { name: DESKTOP_LIBRARY_ENTRY, apiKey: desktopSubscription.localKey }
-          : undefined,
-      );
+    desktop = await configureDesktop(
+      previousState,
+      port,
+      models,
+      llmBase === DESKTOP_OAUTH_UPSTREAM ? desktopSetup : undefined,
+    );
   } catch (error) {
-    if (desktopSubscription)
-      desktopSetupError = `Claude Desktop profile could not be written: ${(error as Error).message}`;
-  }
-  if (
-    !desktopPrevious &&
-    desktopSubscription &&
-    desktopSubscription.credentialId !== previousState.desktopSubscription?.credentialId
-  ) {
-    await desktopSetup?.store.remove(desktopSubscription.credentialId).catch(() => {});
-    desktopSubscription = previousState.desktopSubscription;
+    onMessage?.(`Desktop setup failed: ${(error as Error).message}`);
   }
 
   const state: GatewayState = {
@@ -1814,7 +1912,8 @@ export async function enable(
     enabled: true,
     mode: "proxy",
     port,
-    desktopSubscription,
+    cliSetup: undefined,
+    desktopSubscription: desktop?.subscription ?? previousState.desktopSubscription,
     // What this enable left in the settings, so a later one replaces only its own choice.
     wrote: {
       ...previousState.wrote,
@@ -1835,83 +1934,28 @@ export async function enable(
               previousState.previous.picker !== undefined
                 ? previousState.previous.picker
                 : claude.pickerPrevious,
-            // Re-enabling over the bridge's own desktop wiring keeps the
-            // first enable's snapshot: the recomputed one would record the
-            // bridge's 3P mode and entry as the person's, so disable would
-            // leave Claude Desktop in third-party mode on a stopped proxy.
-            ...(desktopPrevious && !(desktopOurs && previousState.previous.claudeDesktop)
-              ? { claudeDesktop: desktopPrevious }
-              : {}),
+            ...(desktop ? { claudeDesktop: desktop.original } : {}),
           }
         : {
             claude: claude.previous,
             picker: claude.pickerPrevious,
             ...(codexPrevious.topLevel ? { codexTopLevel: codexPrevious.topLevel } : {}),
-            ...(desktopPrevious ? { claudeDesktop: desktopPrevious } : {}),
+            ...(desktop ? { claudeDesktop: desktop.original } : {}),
           },
   };
-  try {
-    saveGatewayState(state);
-  } catch (error) {
-    if (
-      desktopSubscription &&
-      desktopSubscription.credentialId !== previousState.desktopSubscription?.credentialId
-    ) {
-      if (desktopPrevious) restoreClaudeDesktopConfig(desktopPrevious);
-      await desktopSetup?.store.remove(desktopSubscription.credentialId).catch(() => {});
-    }
-    throw error;
-  }
-  const replacedCredential = previousState.desktopSubscription?.credentialId;
-  if (
-    desktopSetup &&
-    replacedCredential &&
-    replacedCredential !== desktopSubscription?.credentialId
-  )
-    await desktopSetup.store.remove(replacedCredential).catch(() => {
-      onMessage?.("The previous subscription token could not be removed from macOS Keychain.");
-    });
-
-  let daemon: EnableResult["daemon"] = "off";
-  let service: EnableResult["service"] = null;
-  // KIMCHI_BRIDGE_DAEMON=0 skips the bring-up (test seam; the configs are
-  // still written and the hooks' ensure starts the daemon in production).
-  if (process.env.KIMCHI_BRIDGE_DAEMON === "0") {
-    daemon = (await health(port)).ok ? "running" : "off";
-  } else {
-    if (desktopSubscription) {
-      const current = await health(port);
-      if (current.ok && !current.desktopSubscription) {
-        stop();
-        for (let i = 0; i < 30 && (await health(port)).ok; i++)
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        if ((await health(port)).ok)
-          throw new Error("The old gateway is still running. Stop it and rerun setup.");
-      }
-    }
-    const outcome = await ensure();
-    daemon = outcome === "running" || outcome === "started" ? outcome : "off";
-    service = installService(serviceEntry());
-  }
+  await saveDesktopSetup(state, previousState, desktop, desktopSetup?.store, onMessage);
+  const running = await startEnabledGateway(state);
   onMessage?.(`Gateway enabled through the local proxy (127.0.0.1:${port}).`);
   onMessage?.(
     "Claude Code and Codex now send their model requests through Kimchi; the /model picker lists them all.",
   );
-  if (desktopPrevious && desktopSubscription)
-    onMessage?.(
-      `Claude Desktop is pinned to teams-test with ${desktopSubscription.models.length} models and fallback disabled. Quit and reopen Claude Desktop.`,
-    );
-  else if (desktopPrevious)
+  if (desktop?.subscription) reportDesktopSetup(desktop.subscription, onMessage);
+  else if (desktop)
     onMessage?.(
       "Claude Desktop is configured for the same proxy; restart the Claude app to switch it over.",
     );
   onMessage?.("Revert anytime with: kimchi-bridge gateway disable");
-  if (desktopSetupError) {
-    const message = `Desktop subscription setup failed: ${desktopSetupError}`;
-    if (desktopSetup?.renew) throw new Error(message);
-    onMessage?.(message);
-  }
-  return { mode: "proxy", port, daemon, service };
+  return { mode: "proxy", port, ...running };
 }
 
 export async function disable(
@@ -1920,9 +1964,11 @@ export async function disable(
 ): Promise<void> {
   using _lock = lockGatewaySetup();
   const state = loadGatewayState();
-  restoreClaudeConfig(state.previous?.claude);
-  restoreClaudePicker(state.previous?.picker);
-  new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
+  if (state.cliSetup !== "none") {
+    restoreClaudeConfig(state.previous?.claude);
+    restoreClaudePicker(state.previous?.picker);
+    new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
+  }
   if (state.previous?.claudeDesktop) {
     restoreClaudeDesktopConfig(state.previous.claudeDesktop);
     onMessage?.("Restart the Claude app to load its previous configuration.");
@@ -1932,6 +1978,7 @@ export async function disable(
   saveGatewayState({
     ...state,
     enabled: false,
+    cliSetup: undefined,
     previous: undefined,
     wrote: undefined,
     desktopSubscription: undefined,

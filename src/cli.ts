@@ -326,31 +326,32 @@ export async function run(
       output("Gateway proxy stopped.\n");
       return;
     }
-    if (verb === "enable") {
-      if (args.length > 3 || (args[2] !== undefined && args[2] !== "--renew-claude-desktop-token"))
-        throw new Error("usage: kimchi-bridge gateway enable [--renew-claude-desktop-token]");
-      const renew = args[2] === "--renew-claude-desktop-token";
-      if (renew && (process.platform !== "darwin" || !gateway.claudeDesktopAppData()))
-        throw new Error("Desktop subscription renewal requires Claude Desktop on macOS.");
+    if (verb === "enable" || verb === "setup-claude-desktop") {
+      const desktopOnly = verb === "setup-claude-desktop";
+      if (
+        desktopOnly &&
+        (args.length > 3 || (args[2] !== undefined && args[2] !== "--reauthorize"))
+      )
+        throw new Error("usage: kimchi-bridge gateway setup-claude-desktop [--reauthorize]");
+      if (!desktopOnly && args.length !== 2) throw new Error("usage: kimchi-bridge gateway enable");
+      if (desktopOnly && process.platform !== "darwin")
+        throw new Error("Claude Desktop subscription setup requires macOS.");
       const desktop =
         process.platform === "darwin" ? await import("./desktop-oauth-setup.ts") : undefined;
-      await gateway.enable(
-        signIn(),
-        message,
-        undefined,
-        desktop && {
-          renew,
-          store: desktop.desktopTokenStore,
-          acquire: () => {
-            const claude = Bun.which("claude");
-            if (!claude || !process.stdin.isTTY)
-              throw new Error(
-                "Open a terminal with Claude Code installed, then rerun Kimchi Bridge setup.",
-              );
-            return desktop.acquireDesktopToken(claude, message);
-          },
+      const setup = desktop && {
+        renew: desktopOnly && args[2] === "--reauthorize",
+        store: desktop.desktopTokenStore,
+        acquire: () => {
+          const claude = Bun.which("claude");
+          if (!claude || !process.stdin.isTTY)
+            throw new Error(
+              "Open a terminal with Claude Code installed, then rerun Kimchi Bridge setup.",
+            );
+          return desktop.acquireDesktopToken(claude, message);
         },
-      );
+      };
+      if (desktopOnly && setup) await gateway.setupClaudeDesktop(setup, message);
+      else await gateway.enable(signIn(), message, undefined, setup);
       return;
     }
     if (verb === "disable") {
@@ -362,7 +363,7 @@ export async function run(
       return;
     }
     throw new Error(
-      "usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable|desktop-oauth",
+      "usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable|setup-claude-desktop|desktop-oauth",
     );
   }
   if (command === "install") {

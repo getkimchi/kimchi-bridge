@@ -183,7 +183,7 @@ export function desktopOAuthHandler(
         return failure(
           401,
           "authentication_error",
-          "Desktop subscription unavailable. Rerun Kimchi Bridge setup.",
+          "Desktop subscription unavailable. Run kimchi bridge setup claude-desktop.",
         );
       const outbound = new Request(`${url.origin}${MESSAGES}?beta=true`, {
         method: "POST",
@@ -203,7 +203,7 @@ export function desktopOAuthHandler(
         return failure(
           response.status,
           "authentication_error",
-          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi-bridge gateway enable --renew-claude-desktop-token.",
+          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi bridge setup claude-desktop --reauthorize.",
         );
       }
       if (response.status >= 300 && response.status < 400) {
