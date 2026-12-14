@@ -44,6 +44,8 @@ import {
 import { credentialPath, loadCredential, saveCredential } from "../src/oauth.ts";
 import type { SignIn } from "../src/kimchi.ts";
 import { tagFor } from "../src/request-tags.ts";
+import { DESKTOP_OAUTH_UPSTREAM } from "../src/desktop-oauth.ts";
+import type { DesktopTokenStore } from "../src/desktop-oauth-setup.ts";
 
 const org = "22222222-2222-4222-8222-222222222222";
 const user = "11111111-1111-4111-8111-111111111111";
@@ -612,6 +614,126 @@ test("enable gives Claude Desktop only the Claude models, which it takes without
     { name: "claude-sonnet-4-6" },
     { name: "anthropic/claude-opus-4-6" },
   ]);
+});
+
+test("gateway setup enrolls Desktop once, refreshes the pinned catalog, renews and rolls back", async () => {
+  const main = desktopInstalled();
+  const key = "castai_v1_desktop-fixture";
+  kimchiKey(key);
+  const signIn = { apiUrl: "https://app.kimchi.dev/api", token: key };
+  const auth = new Map<string, string>();
+  const store: DesktopTokenStore = {
+    get: async (id) => auth.get(id),
+    save: async (id, token) => void auth.set(id, token),
+    remove: async (id) => void auth.delete(id),
+  };
+  let acquired = 0;
+  const setup = { renew: false, store, acquire: async () => `sk-ant-oat01-fixture-${++acquired}` };
+  let catalog = ["claude-sonnet-4-6", "claude-opus-5"];
+  const attempts: Request[] = [];
+  const normalFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin !== DESKTOP_OAUTH_UPSTREAM) return normalFetch(input, init);
+      if (url.pathname === "/v1/models/metadata")
+        return Response.json({ models: [...models, ...sonnet] });
+      if (url.pathname === "/v1/models") {
+        expect(request.headers.get("x-provider-name")).toBe("teams-test");
+        return Response.json({
+          data: catalog.map((id) => ({ id, provider_name: "teams-test", provider: "anthropic" })),
+        });
+      }
+      attempts.push(request);
+      return Response.json({}, { status: 401 });
+    },
+    { preconnect: normalFetch.preconnect },
+  );
+  const library = join(claudeDesktop3pData(), "configLibrary");
+  const profile = () => {
+    const meta = JSON.parse(readFileSync(join(library, "_meta.json"), "utf8"));
+    return JSON.parse(readFileSync(join(library, `${meta.appliedId}.json`), "utf8"));
+  };
+  let daemon: Promise<void> | undefined;
+  cleanups.push(() => {
+    globalThis.fetch = normalFetch;
+    delete process.env.KIMCHI_BRIDGE_DISABLE_POLL_MS;
+  });
+  try {
+    // Upgrade an existing regular Desktop setup without losing the original rollback snapshot.
+    await enable(signIn, undefined, null);
+    await enable(signIn, undefined, null, setup);
+    const first = loadGatewayState().desktopSubscription!;
+    expect(acquired).toBe(1);
+    expect(profile().inferenceModels.map(({ name }: { name: string }) => name)).toEqual(catalog);
+    expect(profile().inferenceGatewayBaseUrl).toContain("/desktop-subscription/anthropic");
+    for (const path of [gatewayStatePath(), join(library, "_meta.json")])
+      expect(readFileSync(path, "utf8")).not.toContain(auth.get(first.credentialId)!);
+    expect(JSON.stringify(profile())).not.toContain(auth.get(first.credentialId)!);
+
+    catalog = ["claude-sonnet-4-6", "claude-haiku-4-5"];
+    await enable(signIn, undefined, null, setup);
+    expect(acquired).toBe(1);
+    expect(profile().inferenceModels.map(({ name }: { name: string }) => name)).toEqual(catalog);
+    await enable(signIn, undefined, null, { ...setup, renew: true });
+    const refreshed = loadGatewayState().desktopSubscription!;
+    expect(acquired).toBe(2);
+    expect(refreshed.localKey).toBe(first.localKey);
+    expect(auth.has(first.credentialId)).toBe(false);
+    await expect(
+      enable(signIn, undefined, null, {
+        ...setup,
+        renew: true,
+        acquire: async () => {
+          throw new Error("authorization canceled");
+        },
+      }),
+    ).rejects.toThrow("authorization canceled");
+    expect(loadGatewayState().desktopSubscription).toEqual(refreshed);
+    expect(attempts).toHaveLength(0);
+
+    await using placeholder = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(),
+    });
+    const preferred = placeholder.port!;
+    process.env.KIMCHI_GATEWAY_PORT = String(preferred);
+    placeholder.stop(true);
+    process.env.KIMCHI_BRIDGE_DISABLE_POLL_MS = "20";
+    daemon = runDaemon(store);
+    for (let i = 0; i < 100 && !(await health(preferred)).ok; i++) await Bun.sleep(10);
+    const port = loadGatewayState().port!;
+    expect((await health(port)).desktopSubscription).toBe(true);
+    const base = `http://127.0.0.1:${port}/desktop-subscription/anthropic`;
+    const headers = { authorization: `Bearer ${refreshed.localKey}` };
+    const listed = await fetch(`${base}/v1/models`, { headers });
+    expect(profile().inferenceGatewayBaseUrl).toBe(base);
+    expect((await listed.json()).data.map(({ id }: { id: string }) => id)).toEqual(catalog);
+    const request = await fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: catalog[1] }),
+    });
+    expect(request.status).toBe(401);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].headers.get("authorization")).toBe(
+      `Bearer ${auth.get(refreshed.credentialId)}`,
+    );
+    expect(attempts[0].headers.get("x-provider-name")).toBe("teams-test");
+    expect((await attempts[0].json()).provider).toEqual({ allow_fallbacks: false });
+  } finally {
+    if (daemon) {
+      saveGatewayState({ ...loadGatewayState(), enabled: false, pid: undefined });
+      await daemon;
+    }
+    await disable(undefined, store);
+  }
+  expect(auth.size).toBe(0);
+  expect(
+    JSON.parse(readFileSync(join(main, "claude_desktop_config.json"), "utf8")).deploymentMode,
+  ).toBeUndefined();
 });
 
 test("without a Claude model enable leaves Claude Desktop as it was", async () => {
