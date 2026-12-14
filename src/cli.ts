@@ -123,7 +123,7 @@ export async function run(
   };
   if (!args.length)
     throw new Error(
-      "usage: kimchi-bridge status | login | install claude|codex|both | update [vX.Y.Z] | uninstall claude|codex|both | enable | disable | flush | export jsonl|csv | gateway start|run|ensure|stop|status|enable|disable | version",
+      "usage: kimchi-bridge status | login | install claude|codex|omp|all | update [vX.Y.Z] | uninstall claude|codex|omp|all | enable | disable | flush | export jsonl|csv | gateway start|run|ensure|stop|status|enable|disable | version",
     );
   const command = args[0];
   // The workspace profile is capture-only. Legacy routing, sign-in and Git tracing
@@ -332,8 +332,8 @@ export async function run(
     throw new Error("usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable");
   }
   if (command === "install") {
-    if (!["claude", "codex", "both"].includes(args[1] ?? ""))
-      throw new Error("choose claude, codex or both");
+    if (!["claude", "codex", "omp", "all", "both"].includes(args[1] ?? ""))
+      throw new Error("choose claude, codex, omp or all");
     // Extract this build's package and let its own install.sh register the plugins.
     const { installPackage } = await import("./install.ts");
     await installPackage(args[1], prefix);
@@ -353,8 +353,8 @@ export async function run(
     return;
   }
   if (command === "uninstall") {
-    if (!["claude", "codex", "both"].includes(args[1]))
-      throw new Error("choose claude, codex or both");
+    if (!["claude", "codex", "omp", "all", "both"].includes(args[1]))
+      throw new Error("choose claude, codex, omp or all");
     const proc = Bun.spawn(["bash", join(prefix, "install.sh"), ...args], {
       stdin: "inherit",
       stdout: "inherit",
@@ -405,6 +405,15 @@ export async function run(
     if (args[1] !== "on" && args[1] !== "off")
       throw new Error("usage: kimchi-bridge codex-trace on|off");
     codexTrace(args[1] === "on");
+    return;
+  }
+  // The installer's omp registration: omp has no marketplace, so the extension payload is
+  // copied into omp's own extensions directory, where omp discovers it.
+  if (command === "omp-extension") {
+    const { installOmpExtension, removeOmpExtension } = await import("./omp.ts");
+    if (args[1] === "install" && args.length === 3) installOmpExtension(args[2]);
+    else if (args[1] === "remove" && args.length === 2) removeOmpExtension();
+    else throw new Error("usage: kimchi-bridge omp-extension install <source>|remove");
     return;
   }
   // Claude Code's SessionStart hook: trace the session's shell commands into its own directory.

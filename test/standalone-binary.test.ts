@@ -56,7 +56,7 @@ function machine() {
     fake = join(root, "fake-bin"),
     callsFile = join(root, "calls");
   for (const dir of [binDir, prefix, state, home, fake]) mkdirSync(dir, { recursive: true });
-  for (const cli of ["claude", "codex"])
+  for (const cli of ["claude", "codex", "omp"])
     writeFileSync(
       join(fake, cli),
       `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(callsFile)}\n`,
@@ -114,6 +114,11 @@ test("a compiled binary installs, re-installs and upgrades a machine without Kim
   expect(statSync(join(releaseA, "plugins/kimchi-work/claude/hooks/hooks.json")).mode & 0o111).toBe(
     0,
   );
+  // The omp extension landed in omp's own extensions directory, receipted like a client.
+  expect(readFileSync(join(prefix, "installed/omp"), "utf8")).toBe(
+    assets.files["markets/omp"]!.trim() + "\n",
+  );
+  expect(existsSync(join(home, ".omp/agent/extensions/kimchi-work/index.js"))).toBe(true);
   // Each client's command forms, against the copied release.
   expect(calls()).toEqual([
     `plugin marketplace add ${releaseA} --scope user`,
@@ -142,6 +147,7 @@ test("a compiled binary installs, re-installs and upgrades a machine without Kim
   expect(result.code).toBe(0);
   expect(result.stdout).toContain("claude plugin already registered");
   expect(result.stdout).toContain("codex plugin already registered");
+  expect(result.stdout).toContain("omp extension already installed");
   expect(statSync(bin).ino).toBe(inode);
   expect(calls().length).toBe(4);
 

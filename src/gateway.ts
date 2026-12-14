@@ -31,6 +31,7 @@ import {
   within,
   writeFileAtomic,
 } from "./platform.ts";
+import { OmpInstallation, ompHasChatGPTAuthorization, type OmpSnapshot } from "./omp.ts";
 import {
   bearerToken,
   endpointsForCredential,
@@ -45,9 +46,16 @@ import {
 } from "./oauth.ts";
 import { billingTags, noteSideCall, readResponseId, recordTag } from "./request-tags.ts";
 import { inspectRequest, requestModel } from "./request-body.ts";
-import { keyHeaders, planProxyAuth } from "./proxy-auth.ts";
+import {
+  keyHeaders,
+  OMP_RESPONSES_PATH,
+  planProxyAuth,
+  PROXY_PLACEHOLDER,
+  RESPONSES_PATH,
+} from "./proxy-auth.ts";
 import {
   buildCodexCatalog,
+  chatgptFeedModelUsable,
   codexCatalogPath,
   CodexInstallation,
   hasUsableChatGPTLogin,
@@ -57,8 +65,6 @@ const DEFAULT_PORT = 8766;
 const PORT_SCAN_SPAN = 10;
 const HEALTH_PATH = "/healthz";
 const HEALTH_MARKER = "kimchi-bridge-gateway";
-/** Placeholder bearer for proxy mode; the proxy replaces it per request. */
-const PROXY_PLACEHOLDER = "kimchi-gateway";
 /** Bounds the file the daemon reads on every request; the picker snapshot used to exceed the old 16 KiB limit. */
 const MAX_GATEWAY_STATE_BYTES = 1 << 20;
 
@@ -78,6 +84,7 @@ export interface GatewayState {
     picker?: string | null;
     codexTopLevel?: Array<[string, string]>;
     claudeDesktop?: Desktop3pPrevious;
+    omp?: OmpSnapshot;
   };
   /** The env values the bridge last wrote into the CLI configs, so later writes replace only its own. */
   wrote?: {
@@ -1263,7 +1270,8 @@ function forwardHeaders(incoming: Headers, auth: Record<string, string>): Header
 // The model requests the gateway bills; each carries its own billing tag.
 const BILLED_PATHS = [
   "/anthropic/v1/messages",
-  "/openai/v1/responses",
+  RESPONSES_PATH,
+  OMP_RESPONSES_PATH,
   "/openai/v1/chat/completions",
 ];
 
@@ -1386,7 +1394,8 @@ export async function proxyRequest(request: Request, llmBase: string): Promise<R
       "this model requires Codex ChatGPT login and CAST AI SSO or a saved Kimchi API key; run kimchi bridge setup\n",
       { status: 401, headers: { "content-type": "text/plain" } },
     );
-  const upstream = `${baseUrl(llmBase)}${url.pathname}${url.search}`;
+  const upstreamPath = url.pathname === OMP_RESPONSES_PATH ? RESPONSES_PATH : url.pathname;
+  const upstream = `${baseUrl(llmBase)}${upstreamPath}${url.search}`;
   let requestId: string | undefined;
   const forward = async (): Promise<Response> => {
     const headers = forwardHeaders(request.headers, await auth.headers());
@@ -1577,6 +1586,18 @@ export async function runDaemon(): Promise<void> {
   } catch (error) {
     log(`Claude Code model env refresh failed: ${(error as Error).message}`);
   }
+  if (port !== preferred && state.previous?.omp) {
+    try {
+      const updated = new OmpInstallation().repoint(
+        state.previous.omp,
+        `http://127.0.0.1:${port}/openai/v1`,
+      );
+      const current = loadGatewayState();
+      saveGatewayState({ ...current, previous: { ...current.previous, omp: updated } });
+    } catch (error) {
+      log(`OMP endpoint rewrite failed: ${(error as Error).message}`);
+    }
+  }
   log(`gateway proxy listening on 127.0.0.1:${port} -> ${target.llmBase}`);
   // Poll for disable while running; SIGTERM also exits (default handler).
   // KIMCHI_BRIDGE_DISABLE_POLL_MS is a test seam.
@@ -1606,6 +1627,34 @@ export interface EnableResult {
   service: "launchd" | "systemd" | null;
 }
 
+async function configureOmpGateway(
+  options: {
+    baseUrl: string;
+    models?: readonly GatewayModel[];
+    previous?: OmpSnapshot;
+    chatGPTAvailable?: boolean;
+  },
+  onMessage?: (message: string) => void,
+): Promise<OmpSnapshot | undefined> {
+  const notify = onMessage ?? log;
+  if (!options.models?.length) {
+    notify("OMP not configured: the gateway catalog has no models.");
+    return undefined;
+  }
+  try {
+    return await new OmpInstallation(process.env).apply({
+      baseUrl: options.baseUrl,
+      models: options.models,
+      previous: options.previous,
+      chatGPTAvailable: options.chatGPTAvailable,
+      notify,
+    });
+  } catch (error) {
+    notify(`OMP not configured: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
 /**
  * Route the CLIs through the Kimchi gateway via the local proxy, for every
  * sign-in: an OAuth credential (adopting Kimchi's own saved login into the
@@ -1629,13 +1678,22 @@ export async function enable(
 
   let modelHeaders: Record<string, string>;
   let llmBase: string;
+  // A ChatGPT login on any client the bridge wires makes the feed's chatgpt-provider rows usable:
+  // Codex CLI's own store, or OMP's account listing. An absent or unreadable OMP state only
+  // leaves the Codex CLI's answer standing; `OmpInstallation.apply` still refuses to guess its
+  // own auth mode when OMP is installed but its state cannot be read.
+  let ompChatGPT: boolean | undefined;
+  try {
+    ompChatGPT = await ompHasChatGPTAuthorization();
+  } catch {
+    ompChatGPT = undefined;
+  }
+  const anyChatGPTLogin = hasUsableChatGPTLogin() || ompChatGPT === true;
   let subscriptionAvailable = false;
   if (credential) {
     modelHeaders = gatewayHeaders(credential);
     llmBase = endpointsForCredential(credential).llmBaseUrl;
-    subscriptionAvailable = Boolean(
-      credential.orgId && bearerToken(credential) && hasUsableChatGPTLogin(),
-    );
+    subscriptionAvailable = Boolean(credential.orgId && bearerToken(credential) && anyChatGPTLogin);
   } else {
     if (!signIn.token) throw new Error("run kimchi-bridge login before enabling the gateway");
     // The proxy reads Kimchi's saved sign-in; a key only in KIMCHI_API_KEY never reaches the daemon.
@@ -1651,7 +1709,7 @@ export async function enable(
       );
     modelHeaders = keyHeaders(saved);
     llmBase = base;
-    subscriptionAvailable = !saved.organizationId && hasUsableChatGPTLogin();
+    subscriptionAvailable = !saved.organizationId && anyChatGPTLogin;
   }
 
   // Fetch the model list first: a failure leaves nothing written.
@@ -1677,6 +1735,18 @@ export async function enable(
     models,
     subscriptionAvailable,
   });
+  // OMP's picker mirrors the gateway feed: chatgpt-provider rows need a usable subscription
+  // login on some wired client, exactly as the Codex catalogue decides.
+  const ompFeed = models.filter((model) => chatgptFeedModelUsable(model, subscriptionAvailable));
+  const ompSnapshot = await configureOmpGateway(
+    {
+      baseUrl: `http://127.0.0.1:${port}/openai/v1`,
+      models: ompFeed,
+      previous: previousState.enabled ? previousState.previous?.omp : undefined,
+      chatGPTAvailable: ompChatGPT,
+    },
+    onMessage,
+  );
   // Claude Desktop ignores the CLI settings, so it is switched into its
   // third-party mode pointing at the same proxy; null when it is not installed
   // or its config cannot be written, which never blocks the CLI wiring.
@@ -1731,6 +1801,7 @@ export async function enable(
             ...(desktopPrevious ? { claudeDesktop: desktopPrevious } : {}),
           },
   };
+  if (ompSnapshot) state.previous = { ...state.previous, omp: ompSnapshot };
   saveGatewayState(state);
 
   let daemon: EnableResult["daemon"] = "off";
@@ -1748,6 +1819,8 @@ export async function enable(
   onMessage?.(
     "Claude Code and Codex now send their model requests through Kimchi; the /model picker lists them all.",
   );
+  if (ompSnapshot)
+    onMessage?.("OMP lists the organization's gateway models under openai-codex, `auto` included.");
   if (desktopPrevious)
     onMessage?.(
       "Claude Desktop is configured for the same proxy; restart the Claude app to switch it over.",
@@ -1761,6 +1834,7 @@ export async function disable(onMessage?: (message: string) => void): Promise<vo
   restoreClaudeConfig(state.previous?.claude);
   restoreClaudePicker(state.previous?.picker);
   new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
+  if (state.previous?.omp) new OmpInstallation().restore(state.previous.omp);
   if (state.previous?.claudeDesktop) {
     restoreClaudeDesktopConfig(state.previous.claudeDesktop);
     onMessage?.("Restart the Claude app to leave third-party mode.");

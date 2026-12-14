@@ -7,6 +7,7 @@ import {
   files,
   marketName,
   marketplaceManifest,
+  ompExtensionTag,
   plugin,
   stub,
   type Client,
@@ -41,6 +42,10 @@ export function buildAssets(root: string): Assets {
     put(`markets/${client}`, marketName(root, client) + "\n", dataMode);
     put(manifestPath(client), marketplaceManifest(root, client), dataMode);
   }
+  // omp has no marketplace: the payload is the extension, and its receipt is the wiring tag.
+  for (const path of files(join(root, "plugins", plugin, "omp")))
+    put(relative(root, path), readFileSync(path, "utf8"), dataMode);
+  put("markets/omp", ompExtensionTag(root) + "\n", dataMode);
   for (const path of [
     "bin/kimchi-bridge",
     `plugins/${plugin}/claude/bin/kimchi-bridge`,

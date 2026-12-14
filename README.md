@@ -9,7 +9,7 @@ An opt-in workspace activity profile also records linked tool-call actions and r
 ### Requirements
 
 - Kimchi, installed with its install script, or the standalone `kimchi-bridge` binary (see [Install without Kimchi](#install-without-kimchi)). The plugins run on Kimchi's runtime, or on the binary when Kimchi is not installed.
-- Claude Code (`claude`), Codex (`codex`) or both, in a version that supports plugins.
+- Claude Code (`claude`) or Codex (`codex`), in a version that supports plugins, and optionally OMP (`omp`) 19.4.9 or newer for gateway routing.
 - GitHub CLI (`gh`) signed in for repositories on GitHub, GitLab CLI (`glab`) signed in for repositories on GitLab.
 - For a self-hosted GitHub or GitLab, `GH_HOST` or `GITLAB_HOST` set to its host name.
 - macOS or Linux (glibc), on arm64 or x86-64.
@@ -32,11 +32,13 @@ The standalone `kimchi-bridge` binary needs no Kimchi. Its installer downloads t
 curl -fsSL https://github.com/getkimchi/kimchi-bridge/releases/latest/download/install.sh | sh
 ```
 
-To choose the clients, end the command with `sh -s -- claude`, `codex` or `both`. To install a given release, set `KIMCHI_BRIDGE_VERSION`, for example `KIMCHI_BRIDGE_VERSION=v0.2.0`. The binary goes to `~/.local/share/kimchi-bridge/bin` and the `kimchi-bridge` command to `~/.local/bin`; `KIMCHI_BRIDGE_PREFIX` and `KIMCHI_BRIDGE_BIN_DIR` move them.
+To choose the clients, end the command with `sh -s -- claude`, `codex`, `omp` or `all` (`both`, the older kimchi releases' default, stays an alias of `all`). To install a given release, set `KIMCHI_BRIDGE_VERSION`, for example `KIMCHI_BRIDGE_VERSION=v0.2.0`. The binary goes to `~/.local/share/kimchi-bridge/bin` and the `kimchi-bridge` command to `~/.local/bin`; `KIMCHI_BRIDGE_PREFIX` and `KIMCHI_BRIDGE_BIN_DIR` move them.
 
-Sign in with `kimchi-bridge login` (see [Sign in](#sign-in)), then start a new Claude Code or Codex session. Codex asks you to trust the hooks. If you install Claude Code or Codex later, run `kimchi-bridge install claude` or `kimchi-bridge install codex`.
+Sign in with `kimchi-bridge login` (see [Sign in](#sign-in)), then start a new Claude Code or Codex session. Codex asks you to trust the hooks. If you install Claude Code, Codex or OMP later, run `kimchi-bridge install claude`, `kimchi-bridge install codex` or `kimchi-bridge install omp`.
 
-If Kimchi is installed too, Kimchi keeps running and updating the plugins, and the binary only waits. If you remove Kimchi later, run `kimchi-bridge install both` once so the plugins run on the binary.
+A client that is not installed is skipped with a warning, so a host with only one of them still gets the bridge — an OMP-only host gets the gateway wiring. An install with none of them fails.
+
+If Kimchi is installed too, Kimchi keeps running and updating the plugins, and the binary only waits. If you remove Kimchi later, run `kimchi-bridge install all` once so the plugins run on the binary.
 
 ### Update
 
@@ -59,7 +61,7 @@ Add a version, such as `kimchi-bridge update v0.2.0`, to install that release in
    kimchi-bridge flush
    ```
 
-3. Remove the plugins. Choose `claude`, `codex` or `both`:
+3. Remove the plugins. Choose `claude`, `codex`, `omp` or `all`:
 
    ```sh
    kimchi-bridge uninstall both
@@ -89,12 +91,22 @@ For Codex, `kimchi bridge setup` (or `kimchi-bridge gateway enable`) is the only
 
 - **Sign-in.** A saved Kimchi API key, or a CAST AI SSO credential that carries an organization, serves ordinary models. Supported subscription models join the same picker once Codex itself is logged in to ChatGPT.
 - **Auto model.** The virtual `auto` model uses the subscription route whenever a ChatGPT login exists, so its per-request choice can include the account's ChatGPT models. Without one, `auto` stays on ordinary models. On each request, a presented ChatGPT token enables both credentials and an absent or placeholder token selects Kimchi auth alone, so logging in or out later needs no setup rerun.
-- **Credentials per model.** Ordinary and unknown models use the Kimchi sign-in alone, and any ChatGPT credential on the request is dropped. Subscription models (including `auto` when routed that way) keep the incoming ChatGPT `Authorization` and add the Kimchi credential as `X-API-Key`, plus `X-CastAi-Organization-Id` under SSO. Every request uses `/openai/v1/responses`.
+- **Credentials per model.** Subscription models (including `auto` when routed that way) keep the incoming ChatGPT `Authorization` and add the Kimchi credential as `X-API-Key`, plus `X-CastAi-Organization-Id` under SSO. Ordinary and unknown models use the Kimchi sign-in alone, and any ChatGPT credential on the request is dropped: the gateway serves a request carrying a ChatGPT login only on its chatgpt subscription rows, so attaching it to an ordinary model would bar the organization's own provider from serving it. A catalogue subscription model without a ChatGPT login is refused with setup guidance. Every request uses `/openai/v1/responses`.
 - **Search.** Each catalogue entry sets `supports_search_tool = true`, with `web_search_tool_type = "text_and_image"` on subscription models and `"text"` on ordinary models. Search works only where the gateway can serve it; the bridge configures no search provider of its own, and `web_search` and `web_search_preview` request bodies pass through unchanged.
 - **What setup leaves alone.** Your own `web_search` mode, `[features]`, plugins and projects stay as they are, and repeated runs are idempotent: setup refreshes the catalogue, and disable restores the previous provider settings.
 - **Picker rows.** The bridge only refreshes rows it wrote. A row you edited stays yours, whether the stored snapshot is a compact fingerprint or the full row from an older state file.
 - **State.** Setup and the sidecar keep their state under `~/.local/state/kimchi-bridge`, and a gateway state file larger than 1 MiB is rejected rather than read partially.
 - **Login lifecycle.** `~/.codex/auth.json` belongs to Codex; logging in and refreshing tokens is its business.
+
+### OMP
+
+For stock **OMP 19.4.9 and newer**, setup lists the organization's gateway models in OMP: every model the feed serves — ChatGPT subscription models and Kimchi-served models alike — is declared under OMP's built-in `openai-codex` provider in the default profile's `models.yml` (or `models.yaml`), each with its feed metadata, `auto` included. OMP's `enabledModels` allow-list is set to them, so models the gateway does not serve (OMP's own bundled Codex rows) stay out of the picker. Their `/openai/v1/codex/responses` requests pass through the local proxy and reach Kimchi's canonical Responses endpoint. A personal `enabledModels` allow-list is left untouched with a warning.
+
+Setup also installs an inert extension into `~/.omp/agent/extensions/kimchi-work/`, so omp is covered by the bridge's receipts, `status` and `uninstall` like any other client; work reporting for omp arrives later. `kimchi bridge setup` enables the gateway on a host where only omp is installed.
+
+Without a ChatGPT login, setup uses a proxy placeholder and the feed's chatgpt-provider models stay out of the picker. If you add that login later, run `gateway enable` again so OMP switches to `auth: oauth` and those models appear; OMP owns subsequent token refresh. The bridge looks up account metadata without copying OAuth tokens into Kimchi's files or logs. ChatGPT-routed requests need a real Kimchi API key for `X-API-Key`, not a Kimchi SSO ID token.
+
+An existing, non-bridge `openai-codex` override is left unchanged with a warning. Named OMP profiles are not modified. Apply and disable preserve unrelated providers, models, and fields, and a model row you edited stays yours. Turning the gateway off removes only bridge-owned fields and restores the previous allow-list. Daemon port changes rewrite the managed URL, so start a new OMP session after a port change.
 
 Run setup again and start a new Codex session after feed changes. While the gateway proxy is
 enabled, `gateway enable` and every install or update rewrite the managed LaunchAgent or systemd
@@ -123,7 +135,7 @@ The plugins also follow Kimchi's PR reporting setting. If you turn it off with `
 | `kimchi-bridge login --no-browser` | Prints the sign-in link instead of opening it. |
 | `kimchi-bridge login --reporting-only` | Signs in without switching inference to the gateway. |
 | `kimchi-bridge login status` | Prints the sign-in state as JSON (used by the in-client sign-in commands). |
-| `kimchi-bridge gateway enable` | Routes Claude Code and Codex through the Kimchi gateway via the local proxy, for OAuth and API-key sign-ins. |
+| `kimchi-bridge gateway enable` | Routes Claude Code, Codex, and OMP through the Kimchi gateway via the local proxy, for OAuth and API-key sign-ins. |
 | `kimchi-bridge gateway disable` | Restores the previous provider settings and stops the proxy. |
 | `kimchi-bridge gateway status` | Shows the gateway state as JSON. |
 | `kimchi-bridge status` | Shows whether the sign-in is verified, the gateway state, the local data folder, queued uploads and recording problems. |

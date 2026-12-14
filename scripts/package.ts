@@ -11,7 +11,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { parse, valid } from "semver";
-import { marketName, marketplaceManifest, plugin, stub, type Client } from "../src/packaging.ts";
+import {
+  marketName,
+  marketplaceManifest,
+  ompExtensionTag,
+  plugin,
+  stub,
+  type Client,
+} from "../src/packaging.ts";
 import { writeAssets } from "./gen-assets.ts";
 
 export function releaseVersion(value: string): string {
@@ -127,6 +134,8 @@ async function main() {
     );
     for (const client of ["claude", "codex"] as const)
       writeFileSync(join(stage, "markets", client), market(client) + "\n");
+    // omp has no marketplace: its receipt is the extension payload's wiring tag.
+    writeFileSync(join(stage, "markets", "omp"), ompExtensionTag(root) + "\n");
     writeFileSync(join(stage, "VERSION"), version + "\n");
     cpSync(join(root, "install.sh"), join(stage, "install.sh"));
     cpSync(join(root, "install.sh"), join(stage, "bootstrap.sh"));

@@ -8,8 +8,14 @@ import {
   type OAuthCredential,
 } from "./oauth.ts";
 
-const PROXY_PLACEHOLDER = "kimchi-gateway";
-const RESPONSES_PATH = "/openai/v1/responses";
+export const PROXY_PLACEHOLDER = "kimchi-gateway";
+export const RESPONSES_PATH = "/openai/v1/responses";
+export const OMP_RESPONSES_PATH = "/openai/v1/codex/responses";
+const RESPONSES_PATHS = new Set([RESPONSES_PATH, OMP_RESPONSES_PATH]);
+
+export function isResponsesPath(pathname: string): boolean {
+  return RESPONSES_PATHS.has(pathname);
+}
 
 export type ProxyAuthPlan =
   | { kind: "unauthenticated" }
@@ -32,12 +38,15 @@ export interface ProxyAuthInput {
 /**
  * Decides which credential a proxied request carries. A subscription call keeps the incoming ChatGPT login and adds a
  * Kimchi credential beside it, because the login owns `Authorization`; every other call drops that login and uses the
- * saved Kimchi sign-in alone. Auto can use either route at any time, regardless of the route fixed at setup.
+ * saved Kimchi sign-in alone. The gateway serves a request carrying a ChatGPT login only on its chatgpt rows (ADR
+ * 0005: subscription traffic never lands on an org-keyed row), so the login must ride only on subscription-routed
+ * models and auto — attaching it to an ordinary model would make the gateway refuse the org's own provider for it.
+ * Auto can use either route at any time, regardless of the route fixed at setup.
  */
 export function planProxyAuth(input: ProxyAuthInput): ProxyAuthPlan {
   const { credential, signIn } = input;
   if (!credential && !signIn?.token) return { kind: "unauthenticated" };
-  const responses = input.pathname === RESPONSES_PATH;
+  const responses = isResponsesPath(input.pathname);
   const auto = responses && input.model === "auto";
   const subscriptionRoute = responses && input.routeFor(input.model) === CODEX_SUBSCRIPTION_ROUTE;
   const chatGPT = responses ? chatGPTAuthorization(input.request) : undefined;
