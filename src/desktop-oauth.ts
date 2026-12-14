@@ -203,7 +203,7 @@ export function desktopOAuthHandler(
         return failure(
           response.status,
           "authentication_error",
-          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi-bridge gateway enable --renew-desktop-token.",
+          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi-bridge gateway enable --renew-claude-desktop-token.",
         );
       }
       if (response.status >= 300 && response.status < 400) {

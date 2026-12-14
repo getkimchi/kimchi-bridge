@@ -327,9 +327,9 @@ export async function run(
       return;
     }
     if (verb === "enable") {
-      if (args.length > 3 || (args[2] !== undefined && args[2] !== "--renew-desktop-token"))
-        throw new Error("usage: kimchi-bridge gateway enable [--renew-desktop-token]");
-      const renew = args[2] === "--renew-desktop-token";
+      if (args.length > 3 || (args[2] !== undefined && args[2] !== "--renew-claude-desktop-token"))
+        throw new Error("usage: kimchi-bridge gateway enable [--renew-claude-desktop-token]");
+      const renew = args[2] === "--renew-claude-desktop-token";
       if (renew && (process.platform !== "darwin" || !gateway.claudeDesktopAppData()))
         throw new Error("Desktop subscription renewal requires Claude Desktop on macOS.");
       const desktop =
