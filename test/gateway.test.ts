@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
   existsSync,
@@ -2583,3 +2584,99 @@ test("a lineup the person replaced with their own curated list stays untouched",
   await disable(() => {});
   expect(pickerInSettings()).toEqual({ options: curated, replaceBuiltInOptions: true });
 });
+
+const sharedKey = "shared-claude-test-key";
+const sharedModels = [{ type: "model" as const, id: "claude-sonnet-4-6", display_name: "Sonnet" }];
+
+async function withSharedDaemon(
+  routing: NonNullable<GatewayState["claudeRouting"]>,
+  callback: (url: string) => Promise<void>,
+  getToken: () => Promise<string | undefined> = async () => "sk-ant-oat01-shared-fixture",
+) {
+  const port = Number(new URL(server(() => new Response("occupied"))).port);
+  process.env.KIMCHI_BRIDGE_DISABLE_POLL_MS = "20";
+  saveGatewayState({
+    enabled: true,
+    mode: "proxy",
+    port,
+    claudeRouting: routing,
+  });
+  const daemon = runDaemon({
+    get: getToken,
+    save: async () => {},
+    remove: async () => {},
+  });
+  try {
+    for (let i = 0; i < 100 && !(await health(port + 1)).ok; i++) await Bun.sleep(10);
+    expect((await health(port + 1)).ok).toBe(true);
+    expect(loadGatewayState().claudeRouting).toEqual(routing);
+    await callback(`http://127.0.0.1:${port + 1}`);
+  } finally {
+    saveGatewayState({ ...loadGatewayState(), enabled: false });
+    await daemon;
+    delete process.env.KIMCHI_BRIDGE_DISABLE_POLL_MS;
+  }
+}
+
+test.each(["plan", "usage-based"] as const)(
+  "shared %s routes use persisted upstream for CLI and Desktop",
+  async (mode) => {
+    const key = "castai_v1_shared-api-key";
+    kimchiKey(key);
+    const attempts: Array<{ headers: Headers; path: string }> = [];
+    const stream = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    const upstream = server((request) => {
+      attempts.push({
+        headers: request.headers,
+        path: new URL(request.url).pathname,
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const routing = {
+      mode,
+      upstream,
+      localKey: sharedKey,
+      models: sharedModels,
+      clients: { code: false, desktop: false },
+      ...(mode === "plan"
+        ? {
+            provider: "fixture-plan",
+            credentialId: "fixture-id",
+            kimchiIdentity: `api-key:${createHash("sha256").update(key).digest("hex")}`,
+          }
+        : {}),
+    } as NonNullable<GatewayState["claudeRouting"]>;
+    await withSharedDaemon(routing, async (url) => {
+      const headers = { authorization: `Bearer ${sharedKey}` };
+      expect((await fetch(`${url}/anthropic/api/hello`, { method: "HEAD" })).status).toBe(200);
+      expect((await (await fetch(`${url}/anthropic/v1/models`, { headers })).json()).data).toEqual(
+        sharedModels,
+      );
+      for (const prefix of ["", "/desktop-subscription"]) {
+        const response = await fetch(`${url}${prefix}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "x-kimchi-authorization": "Bearer foreign",
+            "x-api-key": "foreign",
+          },
+          body: JSON.stringify({ model: sharedModels[0].id, stream: true }),
+        });
+        expect(response.status).toBe(200);
+        expect(await response.text()).toBe(stream);
+      }
+      expect((await fetch(`${url}/desktop-subscription/anthropic/v1/models`)).status).toBe(401);
+    });
+    expect(attempts.map(({ path }) => path)).toEqual(Array(2).fill("/anthropic/v1/messages"));
+    for (const { headers } of attempts) {
+      expect(headers.get("authorization")).toBe(
+        mode === "plan" ? "Bearer sk-ant-oat01-shared-fixture" : `Bearer ${key}`,
+      );
+      expect(headers.get("x-api-key")).toBe(mode === "plan" ? key : null);
+      expect(headers.get("x-provider-name")).toBe(mode === "plan" ? "fixture-plan" : null);
+      expect(headers.has("x-kimchi-authorization")).toBe(false);
+    }
+  },
+);

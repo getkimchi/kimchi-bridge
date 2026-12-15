@@ -16,6 +16,7 @@ export const DESKTOP_OAUTH_PROVIDER = "teams-test";
 const PROVIDER = DESKTOP_OAUTH_PROVIDER;
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 const MESSAGES = "/anthropic/v1/messages";
+const COUNT_TOKENS = `${MESSAGES}/count_tokens`;
 const MODELS = "/anthropic/v1/models";
 export const DESKTOP_OAUTH_UPSTREAM = "https://llm.kimchi.dev";
 export const DESKTOP_OAUTH_PATH = "/desktop-subscription";
@@ -97,12 +98,13 @@ export async function fetchDesktopOAuthModels(
   auth: DesktopGatewayAuth,
   upstream = DESKTOP_OAUTH_UPSTREAM,
   allowEmpty = false,
+  provider = PROVIDER,
 ): Promise<DesktopOAuthModel[]> {
-  const response = await fetch(new URL("/v1/models", upstream), {
+  const response = await fetch(`${upstream.replace(/\/$/, "")}/v1/models`, {
     headers: {
       ...desktopGatewayHeaders(auth),
       Accept: "application/json",
-      "X-Provider-Name": PROVIDER,
+      "X-Provider-Name": provider,
     },
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
@@ -113,7 +115,7 @@ export async function fetchDesktopOAuthModels(
   const models = new Map<string, DesktopOAuthModel>();
   for (const row of catalog.data) {
     if (
-      row?.provider_name !== PROVIDER ||
+      row?.provider_name !== provider ||
       row.provider !== "anthropic" ||
       typeof row.id !== "string" ||
       !isClaudeModel(row.id) ||
@@ -127,7 +129,7 @@ export async function fetchDesktopOAuthModels(
     });
   }
   if (models.size === 0 && !allowEmpty)
-    throw new Error(`No Claude models were returned for ${PROVIDER}.`);
+    throw new Error(`No Claude models were returned for ${provider}.`);
   return [...models.values()].sort(
     (left, right) => Number(right.id === DEFAULT_MODEL) - Number(left.id === DEFAULT_MODEL),
   );
@@ -142,6 +144,7 @@ export function desktopOAuthHandler(
   models: readonly DesktopOAuthModel[],
   upstream = DESKTOP_OAUTH_UPSTREAM,
   onRequest?: (status: number, id: string | null) => void,
+  provider = PROVIDER,
 ): (request: Request) => Promise<Response> {
   const expected = Buffer.from(`Bearer ${credentials.localKey}`);
   const modelsById = new Map(models.map((model) => [model.id, model]));
@@ -170,15 +173,15 @@ export function desktopOAuthHandler(
       );
       return match
         ? Response.json(match)
-        : failure(404, "not_found_error", `Model is unavailable through ${PROVIDER}.`);
+        : failure(404, "not_found_error", `Model is unavailable through ${provider}.`);
     }
-    if (request.method !== "POST" || path !== MESSAGES)
+    if (request.method !== "POST" || (path !== MESSAGES && path !== COUNT_TOKENS))
       return failure(404, "not_found_error", "Endpoint unavailable in Desktop subscription mode.");
 
     const { json } = await inspectRequest(request, true);
     const model = requestModel(json);
     if (typeof model !== "string" || !modelsById.has(model))
-      return failure(400, "invalid_request_error", `Model is unavailable through ${PROVIDER}.`);
+      return failure(400, "invalid_request_error", `Model is unavailable through ${provider}.`);
     const body: Record<string, unknown> = {
       ...(json as Record<string, unknown>),
       provider: { allow_fallbacks: false },
@@ -203,7 +206,7 @@ export function desktopOAuthHandler(
           "authentication_error",
           "Desktop subscription unavailable. Run kimchi bridge setup claude-desktop.",
         );
-      const outbound = new Request(`${url.origin}${MESSAGES}?beta=true`, {
+      const outbound = new Request(`${url.origin}${path}?beta=true`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -212,7 +215,7 @@ export function desktopOAuthHandler(
       const response = await proxyRequest(outbound, upstream, {
         Authorization: `Bearer ${token}`,
         ...desktopGatewayHeaders(auth, true),
-        "X-Provider-Name": PROVIDER,
+        "X-Provider-Name": provider,
         "X-Routing-Enabled": "false",
       });
       onRequest?.(response.status, response.headers.get("request-id"));
@@ -221,7 +224,7 @@ export function desktopOAuthHandler(
         return failure(
           response.status,
           "authentication_error",
-          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi bridge setup claude-desktop --reauthorize.",
+          `${provider} rejected the request. No fallback was attempted. To replace the token, run kimchi bridge setup claude-desktop --reauthorize.`,
         );
       }
       if (response.status >= 300 && response.status < 400) {
