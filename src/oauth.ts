@@ -857,7 +857,7 @@ export async function ensureFresh(
 
 /** The Kimchi CLI's credential store next to its models.json (pi-coding-agent shape). */
 export function kimchiAuthPath(): string {
-  return join(homedir(), ".config", "kimchi", "harness", "auth.json");
+  return join(process.env.HOME || homedir(), ".config", "kimchi", "harness", "auth.json");
 }
 
 /**

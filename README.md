@@ -71,9 +71,10 @@ Your local records and the plugin files stay in `~/.local/state/kimchi-bridge` a
 
 ### Claude Desktop subscription setup
 
-On macOS, `kimchi bridge setup` enrolls Claude Desktop when the saved Kimchi API
-key can list Claude models on `teams-test` at `llm.kimchi.dev`. Setup runs
-`claude setup-token` and asks you to approve the workspace to use in your browser.
+On macOS, `kimchi bridge setup` enrolls Claude Desktop when a saved Kimchi API
+key or Kimchi SSO sign-in can list Claude models on `teams-test` at
+`llm.kimchi.dev`. Setup runs `claude setup-token` and asks you to approve the
+workspace to use in your browser.
 When setup finishes, quit and reopen Claude Desktop. Its picker uses the
 `teams-test` catalog. The regular bridge daemon pins Desktop requests to
 `teams-test` and disables provider and model fallback.

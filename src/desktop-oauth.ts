@@ -78,15 +78,32 @@ export function setupTokens(output: string): Set<string> {
   return found;
 }
 
+export type DesktopGatewayAuth =
+  | { kind: "api-key"; key: string }
+  | { kind: "sso"; bearer: string; organizationId: string };
+
+function desktopGatewayHeaders(
+  auth: DesktopGatewayAuth,
+  withClaudeToken = false,
+): Record<string, string> {
+  if (auth.kind === "api-key") return { "X-API-Key": auth.key };
+  return {
+    [withClaudeToken ? "X-Kimchi-Authorization" : "Authorization"]: `Bearer ${auth.bearer}`,
+    "X-Kimchi-Organization-Id": auth.organizationId,
+  };
+}
+
 export async function fetchDesktopOAuthModels(
-  kimchiKey: string,
+  auth: DesktopGatewayAuth,
   upstream = DESKTOP_OAUTH_UPSTREAM,
   allowEmpty = false,
 ): Promise<DesktopOAuthModel[]> {
-  if (!isKimchiKey(kimchiKey))
-    throw new Error("Desktop subscription mode requires a saved Kimchi API key.");
   const response = await fetch(new URL("/v1/models", upstream), {
-    headers: { Accept: "application/json", "X-API-Key": kimchiKey, "X-Provider-Name": PROVIDER },
+    headers: {
+      ...desktopGatewayHeaders(auth),
+      Accept: "application/json",
+      "X-Provider-Name": PROVIDER,
+    },
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
@@ -120,7 +137,7 @@ export function desktopOAuthHandler(
   credentials: {
     localKey: string;
     subscriptionToken: string | (() => Promise<string | undefined>);
-    kimchiKey: string;
+    kimchiAuth: () => Promise<DesktopGatewayAuth | undefined>;
   },
   models: readonly DesktopOAuthModel[],
   upstream = DESKTOP_OAUTH_UPSTREAM,
@@ -179,7 +196,8 @@ export function desktopOAuthHandler(
         typeof credentials.subscriptionToken === "string"
           ? credentials.subscriptionToken
           : await credentials.subscriptionToken();
-      if (!token || !isSetupToken(token) || !isKimchiKey(credentials.kimchiKey))
+      const auth = await credentials.kimchiAuth();
+      if (!token || !isSetupToken(token) || !auth)
         return failure(
           401,
           "authentication_error",
@@ -193,7 +211,7 @@ export function desktopOAuthHandler(
       });
       const response = await proxyRequest(outbound, upstream, {
         Authorization: `Bearer ${token}`,
-        "X-API-Key": credentials.kimchiKey,
+        ...desktopGatewayHeaders(auth, true),
         "X-Provider-Name": PROVIDER,
         "X-Routing-Enabled": "false",
       });
@@ -230,9 +248,12 @@ export async function runDesktopOAuth(
   const signIn = kimchiSignIn();
   const localKey = randomBytes(32).toString("base64url");
   const kimchiKey = signIn.token ?? "";
-  const models = await fetchDesktopOAuthModels(kimchiKey);
+  if (!isKimchiKey(kimchiKey))
+    throw new Error("The foreground Desktop test requires a saved Kimchi API key.");
+  const auth = { kind: "api-key", key: kimchiKey } as const;
+  const models = await fetchDesktopOAuthModels(auth);
   const fetch = desktopOAuthHandler(
-    { localKey, subscriptionToken: token, kimchiKey },
+    { localKey, subscriptionToken: token, kimchiAuth: async () => auth },
     models,
     DESKTOP_OAUTH_UPSTREAM,
     (status, id) => log(`Desktop ${PROVIDER}: HTTP ${status}${id ? `, request ${id}` : ""}`),
