@@ -11,7 +11,7 @@ action=${1:-install}
 client=${2:-both}
 requested=${3:-}
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-case "$action" in install|update|uninstall|status) ;; *) fail 'Usage: install.sh install|update|uninstall|status claude|codex|omp|all [vVERSION]' ;; esac
+case "$action" in install|update|uninstall|status|install-code) ;; *) fail 'Usage: install.sh install|update|uninstall|status|install-code claude|codex|omp|all [vVERSION]' ;; esac
 # "both" stays accepted as an alias of "all": every released kimchi passes it as its default.
 case "$client" in claude|codex|omp|all|both) ;; *) fail 'Choose claude, codex, omp or all.' ;; esac
 case "$prefix:$bin_dir" in /*:/*) ;; *) fail 'Install and binary directories must be absolute.' ;; esac
@@ -24,9 +24,11 @@ valid_version() {
   case "$rc" in ""|*[!0123456789]*) return 1 ;; esac
 }
 clients=()
-[[ "$client" == codex || "$client" == omp ]] || clients+=(claude)
-[[ "$client" == claude || "$client" == omp ]] || clients+=(codex)
-[[ "$client" == claude || "$client" == codex ]] || clients+=(omp)
+if [[ "$action" != install-code ]]; then
+  [[ "$client" == codex || "$client" == omp ]] || clients+=(claude)
+  [[ "$client" == claude || "$client" == omp ]] || clients+=(codex)
+  [[ "$client" == claude || "$client" == codex ]] || clients+=(omp)
+fi
 
 if [[ "$action" == status ]]; then
   for cli in "${clients[@]}"; do
@@ -40,19 +42,21 @@ fi
 # install, so a host with only one of them still gets the bridge — an omp-only host gets the
 # gateway wiring. An install with none of them has nothing to wire, so it stays an error.
 present=()
-if [[ "$action" == uninstall ]]; then
-  for cli in "${clients[@]}"; do
-    # Uninstalling skips a client the plugins were never added to; omp's extension is removed
-    # through the bridge binary itself, so omp on PATH is never required for it.
-    [[ "$cli" == omp ]] && continue
-    [[ ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
-    command -v "$cli" >/dev/null || fail "Install official $cli first."
-  done
-else
-  for cli in "${clients[@]}"; do
-    if command -v "$cli" >/dev/null; then present+=("$cli"); else printf 'Skipping %s: not installed.\n' "$cli" >&2; fi
-  done
-  [[ ${#present[@]} -gt 0 ]] || fail 'Install claude, codex or omp first.'
+if [[ "$action" != install-code ]]; then
+  if [[ "$action" == uninstall ]]; then
+    for cli in "${clients[@]}"; do
+      # Uninstalling skips a client the plugins were never added to; omp's extension is removed
+      # through the bridge binary itself, so omp on PATH is never required for it.
+      [[ "$cli" == omp ]] && continue
+      [[ ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
+      command -v "$cli" >/dev/null || fail "Install official $cli first."
+    done
+  else
+    for cli in "${clients[@]}"; do
+      if command -v "$cli" >/dev/null; then present+=("$cli"); else printf 'Skipping %s: not installed.\n' "$cli" >&2; fi
+    done
+    [[ ${#present[@]} -gt 0 ]] || fail 'Install claude, codex or omp first.'
+  fi
 fi
 mkdir -p "$prefix/installed" "$bin_dir"
 if [[ "$action" != uninstall && ( -e "$bin_dir/kimchi-bridge" || -L "$bin_dir/kimchi-bridge" ) ]]; then
@@ -185,6 +189,12 @@ if [[ -z "$standalone" ]]; then
 elif [[ ! -e "$bin_dir/kimchi-bridge" ]]; then
   ln -s "$prefix/bin/kimchi-bridge" "$bin_dir/.kimchi-bridge.new.$$"
   mv -f -- "$bin_dir/.kimchi-bridge.new.$$" "$bin_dir/kimchi-bridge"
+fi
+# Desktop setup needs the bridge executable and service, but no plugin registration or activation.
+if [[ "$action" == install-code ]]; then
+  cp "$target/bootstrap.sh" "$prefix/install.sh" || fail 'Package missing bootstrap.sh: reinstall the plugins.'
+  chmod 700 "$prefix/install.sh"
+  exit 0
 fi
 registered=
 for cli in "${clients[@]}"; do

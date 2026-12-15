@@ -44,7 +44,7 @@ interface Sandbox {
   binDir: string;
   /** Executable shims to place on PATH, keyed by command name. */
   shims: Record<string, string>;
-  run: (clientArg: string, extraArg?: string) => RunResult;
+  run: (clientArg: string, extraArg?: string, action?: string) => RunResult;
   runRaw: (...args: string[]) => RunResult;
   /** The arguments the sandbox kimchi-bridge binary was invoked with, in order. */
   calls: () => string[];
@@ -95,9 +95,9 @@ function makeSandbox(standalone = false): Sandbox {
     prefix: join(root, "prefix"),
     binDir: join(root, "bin-dir"),
     shims: {},
-    run(clientArg: string, extraArg?: string): RunResult {
+    run(clientArg: string, extraArg?: string, action = "install"): RunResult {
       return this.runRaw(
-        ...(extraArg === undefined ? ["install", clientArg] : ["install", clientArg, extraArg]),
+        ...(extraArg === undefined ? [action, clientArg] : [action, clientArg, extraArg]),
       );
     },
     runRaw(...args: string[]): RunResult {
@@ -141,6 +141,18 @@ describe("install.sh", () => {
 
   afterEach(() => {
     rmSync(sandbox.root, { recursive: true, force: true });
+  });
+
+  it("installs the bridge executable for Desktop without invoking plugin clients or activation", () => {
+    const result = sandbox.run("both", undefined, "install-code");
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(readlinkSync(join(sandbox.binDir, "kimchi-bridge"))).toBe(
+      join(sandbox.prefix, "releases", "v0.0.0", "bin", "kimchi-bridge"),
+    );
+    expect(existsSync(join(sandbox.prefix, "installed", "claude"))).toBe(false);
+    expect(existsSync(join(sandbox.prefix, "installed", "codex"))).toBe(false);
+    expect(existsSync(join(sandbox.prefix, "install.sh"))).toBe(true);
+    expect(result.stdout).toBe("");
   });
 
   it("parses as bash", () => {

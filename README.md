@@ -71,6 +71,31 @@ Your local records and the plugin files stay in `~/.local/state/kimchi-bridge` a
 
 ## Use
 
+### Claude Desktop subscription setup
+
+On macOS, `kimchi bridge setup` enrolls Claude Desktop when the saved Kimchi API
+key can list Claude models on `teams-test` at `llm.kimchi.dev`. Setup runs
+`claude setup-token` and asks you to approve the workspace to use in your browser.
+When setup finishes, quit and reopen Claude Desktop. Its picker uses the
+`teams-test` catalog. The regular bridge daemon pins Desktop requests to
+`teams-test` and disables provider and model fallback.
+
+The bridge stores the Claude token in macOS Keychain and reuses it on later
+runs. On macOS, `kimchi bridge setup claude-desktop` sets up Desktop or refreshes
+its model picker independently. Anthropic documents a one-year token lifetime.
+To replace the token or switch workspaces, run
+`kimchi bridge setup claude-desktop --reauthorize`. To restore the original
+Desktop profile and remove the saved token, run `kimchi-bridge gateway disable`
+and restart Desktop.
+
+The subscription flow requires Anthropic authorization for Kimchi to handle
+Claude.ai credentials. See Anthropic’s
+[credential-use rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+and [Desktop gateway authentication](https://claude.com/docs/third-party/claude-desktop/gateway#choose-an-authentication-approach).
+
+If you ran the earlier foreground experiment with
+`kimchi-bridge gateway desktop-oauth`, stop it with Ctrl+C before running setup.
+
 ### Sign in
 
 There is nothing to set up: the plugins report with your Kimchi sign-in. They use the API key in `KIMCHI_API_KEY` or `~/.config/kimchi/config.json`, or else your Kimchi SSO login, in Kimchi's region. To sign in or switch accounts, run `kimchi`. Without Kimchi, sign in with `kimchi-bridge login`, described below.
