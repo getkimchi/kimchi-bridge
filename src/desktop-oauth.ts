@@ -140,6 +140,7 @@ export function desktopOAuthHandler(
     localKey: string;
     subscriptionToken: string | (() => Promise<string | undefined>);
     kimchiAuth: () => Promise<DesktopGatewayAuth | undefined>;
+    forwardFallbackHeader?: boolean;
   },
   models: readonly DesktopOAuthModel[],
   upstream = DESKTOP_OAUTH_UPSTREAM,
@@ -182,12 +183,15 @@ export function desktopOAuthHandler(
     const model = requestModel(json);
     if (typeof model !== "string" || !modelsById.has(model))
       return failure(400, "invalid_request_error", `Model is unavailable through ${provider}.`);
-    const body: Record<string, unknown> = {
-      ...(json as Record<string, unknown>),
-      provider: { allow_fallbacks: false },
-    };
-    // Strip model-chain and header overrides before adding the fixed provider policy.
-    for (const field of ["models", "fallbacks", "extra_headers", "tags"]) delete body[field];
+    const fallbackModels =
+      credentials.forwardFallbackHeader && path === MESSAGES
+        ? request.headers.get("x-fallback-models")?.trim()
+        : undefined;
+    const body: Record<string, unknown> = { ...(json as Record<string, unknown>) };
+    // The request header is the only way to opt in to gateway-managed fallback.
+    for (const field of ["models", "fallbacks", "extra_headers", "tags", "provider"])
+      delete body[field];
+    if (!fallbackModels) body.provider = { allow_fallbacks: false };
     const headers = new Headers({ "content-type": "application/json" });
     for (const name of FORWARDED_HEADERS) {
       const value = request.headers.get(name);
@@ -215,16 +219,22 @@ export function desktopOAuthHandler(
       const response = await proxyRequest(outbound, upstream, {
         Authorization: `Bearer ${token}`,
         ...desktopGatewayHeaders(auth, true),
-        "X-Provider-Name": provider,
+        // A provider name filters every entry in the gateway's model chain.
+        ...(fallbackModels
+          ? { "X-Fallback-Models": fallbackModels }
+          : { "X-Provider-Name": provider }),
         "X-Routing-Enabled": "false",
       });
       onRequest?.(response.status, response.headers.get("request-id"));
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel();
+        const rejection = fallbackModels
+          ? "The gateway rejected the request."
+          : `${provider} rejected the request. No fallback was attempted.`;
         return failure(
           response.status,
           "authentication_error",
-          `${provider} rejected the request. No fallback was attempted. To replace the token, run kimchi bridge setup claude-desktop --reauthorize.`,
+          `${rejection} To replace the token, run kimchi bridge setup claude-desktop --reauthorize.`,
         );
       }
       if (response.status >= 300 && response.status < 400) {

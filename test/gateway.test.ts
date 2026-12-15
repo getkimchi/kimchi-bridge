@@ -2714,6 +2714,62 @@ test.each(["plan", "usage-based"] as const)(
   },
 );
 
+test("shared Claude plan forwards a caller's fallback chain without limiting it to one provider", async () => {
+  const key = "castai_v1_shared-api-key";
+  kimchiKey(key);
+  const chain = "glm-5.3, kimi-k2.6";
+  const attempts: Array<{ headers: Headers; body: Record<string, unknown> }> = [];
+  const upstream = server(async (request) => {
+    attempts.push({ headers: request.headers, body: await request.json() });
+    return Response.json({ content: [] }, { status: 403 });
+  });
+  await withSharedDaemon(
+    {
+      mode: "plan",
+      upstream,
+      localKey: sharedKey,
+      models: sharedModels,
+      clients: { code: true, desktop: false },
+      provider: "fixture-plan",
+      credentialId: "fixture-id",
+      kimchiIdentity: `api-key:${createHash("sha256").update(key).digest("hex")}`,
+    },
+    async (url) => {
+      for (const header of [chain, ""]) {
+        const response = await fetch(`${url}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${sharedKey}`,
+            "x-fallback-models": header,
+            "x-provider-name": "caller-override",
+          },
+          body: JSON.stringify({
+            model: sharedModels[0].id,
+            models: ["body-override"],
+            provider: { allow_fallbacks: header.length === 0 },
+          }),
+        });
+        expect(response.status).toBe(403);
+        await response.body?.cancel();
+      }
+    },
+  );
+  expect(attempts).toHaveLength(2);
+  const [optedIn, defaultPlan] = attempts;
+  expect(optedIn.headers.get("x-fallback-models")).toBe(chain);
+  expect(optedIn.headers.get("x-provider-name")).toBeNull();
+  expect(optedIn.headers.get("x-routing-enabled")).toBe("false");
+  expect(optedIn.headers.get("authorization")).toBe("Bearer sk-ant-oat01-shared-fixture");
+  expect(optedIn.headers.get("x-api-key")).toBe(key);
+  expect(optedIn.body).toEqual({ model: sharedModels[0].id });
+  expect(defaultPlan.headers.has("x-fallback-models")).toBe(false);
+  expect(defaultPlan.headers.get("x-provider-name")).toBe("fixture-plan");
+  expect(defaultPlan.body).toEqual({
+    model: sharedModels[0].id,
+    provider: { allow_fallbacks: false },
+  });
+});
+
 test("shared setup validates the override and keeps the selected region as the default", () => {
   expect(sharedClaudeUpstream("https://app.eu.kimchi.dev/api")).toBe("https://llm.eu.kimchi.dev");
   process.env.KIMCHI_BASE_URL = "http://127.0.0.1:57384";

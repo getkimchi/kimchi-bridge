@@ -1670,6 +1670,7 @@ function desktopSubscriptionRoute(store: DesktopTokenStore) {
     return desktopOAuthHandler(
       {
         localKey: config.localKey,
+        forwardFallbackHeader: Boolean(plan),
         kimchiAuth: plan
           ? async () => {
               const current = await sharedKimchiAuth().catch(() => undefined);

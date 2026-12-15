@@ -86,14 +86,20 @@ kimchi bridge setup claude-desktop --reauthorize
 ```
 
 Plan setup opens `claude setup-token` and saves the authorization in macOS
-Keychain. Choose the Claude workspace you want both clients to use. The gateway
-uses only the selected subscription provider. If Anthropic rejects the
-authorization, the request fails without a usage-based fallback. At setup, you
-can approve one short inference check. Setup reports when inference is still
-unverified. Plan access depends on the selected workspace's policies. When updating a split
-setup from an older bridge, confirm the new shared mode. Setup asks for fresh
-Claude authorization if it cannot verify that the legacy token belongs to the
-same Kimchi sign-in and subscription provider.
+Keychain. Choose the Claude workspace you want both clients to use. By default,
+plan requests use only the selected subscription provider. At setup, you can
+approve one short inference check. Setup reports when inference is still
+unverified. Plan access depends on the selected workspace's policies. When
+updating a split setup from an older bridge, confirm the new shared mode. Setup
+asks for fresh Claude authorization if it cannot verify that the legacy token
+belongs to the same Kimchi sign-in and subscription provider.
+
+To opt in to usage-based fallback for Claude Code, add
+`X-Fallback-Models: YOUR_FALLBACK_MODEL` to `env.ANTHROPIC_CUSTOM_HEADERS` in
+`~/.claude/settings.json`. Separate it from any existing headers with a newline
+(`\n` in JSON). For shared plan requests carrying this header, the gateway selects
+providers for the requested model and fallback chain. The requested model is
+first in the chain, and the fallback may incur Kimchi usage-based charges.
 
 Desktop-only setup updates the Desktop profile and leaves the CLI settings
 alone. Reauthorization replaces the shared Claude authorization, so Claude Code
