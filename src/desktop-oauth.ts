@@ -7,7 +7,7 @@ import {
   restoreClaudeDesktopConfig,
   writeClaudeDesktopConfig,
 } from "./gateway.ts";
-import { kimchiSignIn } from "./kimchi.ts";
+import { baseUrl, kimchiSignIn } from "./kimchi.ts";
 import { lockSync } from "./platform.ts";
 import { inspectRequest, requestModel } from "./request-body.ts";
 import { stateRoot } from "./settings.ts";
@@ -100,7 +100,7 @@ export async function fetchDesktopOAuthModels(
   allowEmpty = false,
   provider = PROVIDER,
 ): Promise<DesktopOAuthModel[]> {
-  const response = await fetch(`${upstream.replace(/\/$/, "")}/v1/models`, {
+  const response = await fetch(`${baseUrl(upstream)}/v1/models`, {
     headers: {
       ...desktopGatewayHeaders(auth),
       Accept: "application/json",

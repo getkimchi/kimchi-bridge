@@ -5,7 +5,7 @@
 // request carries Kimchi's billing tag so its bill can be found, as Kimchi's
 // own requests do (CAST AI, Apache-2.0: src/integrations/claude-code.ts,
 // codex.ts, extensions/work-attribution/request-tags.ts).
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -14,6 +14,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -33,6 +34,7 @@ import {
 } from "./platform.ts";
 import {
   bearerToken,
+  credentialPath,
   deleteCredential,
   endpointsForCredential,
   ensureFresh,
@@ -51,9 +53,11 @@ import {
   type DesktopGatewayAuth,
   type DesktopOAuthModel,
   DESKTOP_OAUTH_PATH,
+  DESKTOP_OAUTH_PROVIDER,
   DESKTOP_OAUTH_UPSTREAM,
   desktopOAuthHandler,
   isKimchiKey,
+  isSetupToken,
 } from "./desktop-oauth.ts";
 import {
   type DesktopSubscription,
@@ -64,6 +68,7 @@ import {
 import {
   buildCodexCatalog,
   codexCatalogPath,
+  codexConfigPath,
   CodexInstallation,
   hasUsableChatGPTLogin,
 } from "./codex.ts";
@@ -74,6 +79,7 @@ const HEALTH_PATH = "/healthz";
 const HEALTH_MARKER = "kimchi-bridge-gateway";
 /** Placeholder bearer for proxy mode; the proxy replaces it per request. */
 const PROXY_PLACEHOLDER = "kimchi-gateway";
+const CLAUDE_LOCAL_KEY_PREFIX = "kimchi-claude-local-";
 /** Bounds the file the daemon reads on every request; the picker snapshot used to exceed the old 16 KiB limit. */
 const MAX_GATEWAY_STATE_BYTES = 1 << 20;
 
@@ -356,7 +362,9 @@ function claudePickerRows(models: readonly GatewayModel[]): ClaudePickerRow[] {
     rows.push({
       model: model.slug,
       ...(model.display_name ? { label: model.display_name } : {}),
-      description: `${String(context)}k context window · Kimchi gateway`,
+      description: context
+        ? `${String(context)}k context window · Kimchi gateway`
+        : "Kimchi gateway",
     });
   }
   return rows;
@@ -684,6 +692,7 @@ export function writeClaudeDesktopConfig(
   anthropicBaseUrl: string,
   models: readonly Pick<GatewayModel, "slug">[],
   profile = { name: DESKTOP_LIBRARY_ENTRY, apiKey: PROXY_PLACEHOLDER },
+  capture?: (path: string) => void,
 ): Desktop3pPrevious | null {
   const appData = claudeDesktopAppData();
   if (!appData) return null;
@@ -699,6 +708,7 @@ export function writeClaudeDesktopConfig(
     createdEntry: false,
     entryId: "",
   };
+  capture?.(join(appData, DESKTOP_CONFIG_FILE));
   config[DESKTOP_MODE_KEY] = "3p";
   writeFileAtomic(
     join(appData, DESKTOP_CONFIG_FILE),
@@ -734,6 +744,8 @@ export function writeClaudeDesktopConfig(
   previous.appliedId = isConfigId(meta.appliedId) ? meta.appliedId : null;
   meta.appliedId = previous.entryId;
   meta.entries = entries;
+  capture?.(join(library, "_meta.json"));
+  capture?.(join(library, `${previous.entryId}.json`));
   writeFileAtomic(join(library, "_meta.json"), JSON.stringify(meta, null, 2) + "\n", 0o600);
   writeFileAtomic(
     join(library, `${previous.entryId}.json`),
@@ -1173,6 +1185,7 @@ export interface HealthInfo {
   port: number;
   desktopSubscription?: boolean;
   desktopSso?: boolean;
+  sharedClaude?: boolean;
 }
 
 export async function health(port: number, timeoutMs = 250): Promise<HealthInfo> {
@@ -1186,6 +1199,7 @@ export async function health(port: number, timeoutMs = 250): Promise<HealthInfo>
       pid?: number;
       desktopSubscription?: boolean;
       desktopSso?: boolean;
+      sharedClaude?: boolean;
     } | null;
     if (body?.service !== HEALTH_MARKER) return { ok: false, port };
     return {
@@ -1195,6 +1209,7 @@ export async function health(port: number, timeoutMs = 250): Promise<HealthInfo>
       port,
       ...(body.desktopSubscription ? { desktopSubscription: true } : {}),
       ...(body.desktopSso ? { desktopSso: true } : {}),
+      ...(body.sharedClaude ? { sharedClaude: true } : {}),
     };
   } catch {
     return { ok: false, port };
@@ -1500,6 +1515,7 @@ export async function proxyRequest(
       headers,
       body: body === undefined ? undefined : Buffer.from(body),
       redirect: "manual",
+      ...(requestAuth ? { signal: request.signal } : {}),
     });
   };
   let response = await forward();
@@ -1580,20 +1596,24 @@ async function desktopKimchiAuth(adopt = false): Promise<DesktopGatewayAuth | un
   if (bearer && credential.orgId) return { kind: "sso", bearer, organizationId: credential.orgId };
 }
 
+function sharedSsoPath(): string {
+  return join(stateRoot(), "claude-kimchi-sso.json");
+}
+
 async function sharedKimchiAuth(): Promise<{
   auth: DesktopGatewayAuth;
   apiUrl: string;
   identity: string;
 }> {
   const saved = kimchiSignIn();
-  if (saved.token && !saved.organizationId && isKimchiKey(saved.token))
+  if (saved.token && !saved.organizationId)
     return {
       auth: { kind: "api-key", key: saved.token },
       apiUrl: saved.apiUrl,
       identity: `api-key:${createHash("sha256").update(saved.token).digest("hex")}`,
     };
   const seed = seedFromKimchi();
-  const path = seed ? desktopSsoPath() : undefined;
+  const path = seed ? sharedSsoPath() : undefined;
   if (seed?.orgId) {
     const stored = loadCredential(path);
     if (
@@ -1608,7 +1628,7 @@ async function sharedKimchiAuth(): Promise<{
   if (!bearer || !credential.orgId) throw new Error("A saved Kimchi sign-in is required.");
   return {
     auth: { kind: "sso", bearer, organizationId: credential.orgId },
-    apiUrl: endpointsForCredential(credential).castApiUrl,
+    apiUrl: endpointsForCredential(credential, {}).castApiUrl,
     identity: `sso:${credential.region}:${credential.orgId}:${credential.actorId ?? ""}`,
   };
 }
@@ -1692,9 +1712,18 @@ function desktopBaseUrl(port: number, subscription: DesktopSubscription | undefi
   return `http://127.0.0.1:${port}${subscription ? DESKTOP_OAUTH_PATH : ""}/anthropic`;
 }
 
+function rewriteSharedClaudePort(base: string, localKey: string): void {
+  const path = claudeSettingsPath();
+  const settings = readJsonFile(path);
+  const env = settings.env as Record<string, unknown> | undefined;
+  if (env?.ANTHROPIC_AUTH_TOKEN !== localKey) return;
+  env.ANTHROPIC_BASE_URL = base;
+  writeJsonFile(path, settings);
+}
+
 export async function runDaemon(store = desktopTokenStore): Promise<void> {
   const state = loadGatewayState();
-  const target = upstream();
+  const target = state.claudeRouting ? undefined : upstream();
   if (!target && !state.claudeRouting)
     throw new Error("no sign-in; run kimchi-bridge login or sign in to Kimchi");
   const preferred = gatewayPort(state);
@@ -1731,7 +1760,8 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
         fetch: async (request: Request): Promise<Response> => {
           const url = new URL(request.url);
           if (url.pathname === HEALTH_PATH) {
-            const current = upstream();
+            const state = loadGatewayState();
+            const current = state.claudeRouting ? undefined : upstream();
             return Response.json({
               ok: true,
               service: HEALTH_MARKER,
@@ -1739,6 +1769,7 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
               port: server?.port ?? candidate,
               desktopSubscription: true,
               desktopSso: true,
+              sharedClaude: true,
               region: current?.region,
               organizationId: current?.organizationId,
             });
@@ -1775,6 +1806,12 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
                     });
               }
             }
+            if (
+              request.headers.get("authorization")?.startsWith(`Bearer ${CLAUDE_LOCAL_KEY_PREFIX}`)
+            )
+              return new Response("Claude gateway credential is invalid for this route.\n", {
+                status: 401,
+              });
             const current = upstream();
             if (!current)
               return new Response("Kimchi sign-in required; run kimchi-bridge login\n", {
@@ -1827,19 +1864,22 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
     mode: "proxy",
     port,
     pid: process.pid,
-    region: target?.region,
-    organizationId: target?.organizationId,
+    region: state.claudeRouting ? state.region : target?.region,
+    organizationId: state.claudeRouting ? state.organizationId : target?.organizationId,
   });
   if (
     port !== preferred &&
-    (state.claudeRouting?.clients.code || (!state.cliSetup && !state.claudeRouting))
+    !state.cliSetup &&
+    (!state.claudeRouting || state.claudeRouting.clients.code)
   ) {
     // The persisted port moved; repoint the CLI configs so new sessions follow.
     try {
-      writeClaudeConfig(
-        `http://127.0.0.1:${port}/anthropic`,
-        state.claudeRouting?.localKey ?? PROXY_PLACEHOLDER,
-      );
+      const base = `http://127.0.0.1:${port}/anthropic`;
+      if (state.claudeRouting) {
+        rewriteSharedClaudePort(base, state.claudeRouting.localKey);
+      } else {
+        writeClaudeConfig(base, PROXY_PLACEHOLDER);
+      }
       log(`port moved to ${port}; CLI configs rewritten`);
     } catch (error) {
       log(`port moved to ${port} but CLI config rewrite failed: ${(error as Error).message}`);
@@ -1982,26 +2022,33 @@ async function saveDesktopSetup(
     });
 }
 
+async function stopOldGateway(port: number): Promise<void> {
+  stop();
+  for (let i = 0; i < 30 && (await health(port)).ok; i++)
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  if ((await health(port)).ok)
+    throw new Error("The old gateway is still running. Stop it and rerun setup.");
+}
+
 async function startEnabledGateway(
   state: GatewayState,
 ): Promise<Pick<EnableResult, "daemon" | "service">> {
   const port = gatewayPort(state);
   if (process.env.KIMCHI_BRIDGE_DAEMON === "0")
     return { daemon: (await health(port)).ok ? "running" : "off", service: null };
-  if (state.desktopSubscription) {
+  if (state.desktopSubscription || state.claudeRouting) {
     const current = await health(port);
-    if (current.ok && !current.desktopSso) {
-      stop();
-      for (let i = 0; i < 30 && (await health(port)).ok; i++)
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      if ((await health(port)).ok)
-        throw new Error("The old gateway is still running. Stop it and rerun setup.");
+    if (current.ok && (state.claudeRouting ? !current.sharedClaude : !current.desktopSso)) {
+      await stopOldGateway(port);
     }
   }
   const outcome = await ensure();
   const daemon = outcome === "running" || outcome === "started" ? outcome : "off";
-  if (state.cliSetup && (daemon === "off" || !(await health(loadGatewayState().port ?? port)).ok))
-    throw new Error("The Claude Desktop gateway did not start. Check gateway.log and rerun setup.");
+  if (
+    (state.cliSetup || state.claudeRouting) &&
+    (daemon === "off" || !(await health(loadGatewayState().port ?? port)).ok)
+  )
+    throw new Error("The Claude gateway did not start. Check gateway.log and rerun setup.");
   return { daemon, service: installService(serviceEntry()) };
 }
 
@@ -2012,6 +2059,343 @@ function reportDesktopSetup(
   onMessage?.(
     `Claude Desktop is pinned to the subscription provider with ${subscription.models.length} models and fallback disabled. Quit and reopen Claude Desktop.`,
   );
+}
+
+type ClaudeMode = ClaudeRouting["mode"];
+
+interface SharedClaudeSetup {
+  desktopOnly?: boolean;
+  mode?: ClaudeMode;
+  provider?: string;
+  renew?: boolean;
+  store?: DesktopTokenStore;
+  acquire?: () => Promise<string>;
+  chooseMode?: (current?: ClaudeMode) => Promise<ClaudeMode>;
+  chooseProvider?: () => Promise<string>;
+  verify?: () => Promise<boolean>;
+}
+
+function planCredentialId(state: GatewayState): string | undefined {
+  return state.claudeRouting?.mode === "plan"
+    ? state.claudeRouting.credentialId
+    : state.desktopSubscription?.credentialId;
+}
+
+function snapshotFiles() {
+  const files = new Map<string, { content: string; mode: number } | undefined>();
+  return {
+    capture(path: string) {
+      if (files.has(path)) return;
+      try {
+        files.set(path, { content: readFileSync(path, "utf8"), mode: statSync(path).mode & 0o777 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        files.set(path, undefined);
+      }
+    },
+    restore() {
+      const failures: string[] = [];
+      for (const [path, original] of [...files].reverse()) {
+        try {
+          if (original) writeFileAtomic(path, original.content, original.mode);
+          else rmSync(path, { force: true });
+        } catch {
+          failures.push(basename(path));
+        }
+      }
+      if (failures.length) throw new Error(`Could not restore ${failures.join(", ")}.`);
+    },
+  };
+}
+
+function sharedClaudeModelEnv(
+  models: readonly GatewayModel[],
+  mode: ClaudeMode,
+): Record<string, string> {
+  if (mode === "usage-based") return claudeModelEnv(models);
+  const haiku = models.find(({ slug }) => slug.includes("haiku"))?.slug ?? models[0].slug;
+  return { ANTHROPIC_MODEL: models[0].slug, ANTHROPIC_DEFAULT_HAIKU_MODEL: haiku };
+}
+
+export async function setupSharedClaude(
+  setup: SharedClaudeSetup,
+  onMessage?: (message: string) => void,
+): Promise<EnableResult> {
+  using _lock = lockGatewaySetup();
+  const previous = loadGatewayState();
+  const current = previous.claudeRouting;
+  const legacy = previous.desktopSubscription;
+  const port = gatewayPort(previous);
+  const store = setup.store ?? desktopTokenStore;
+  const desktopAvailable = Boolean(claudeDesktopAppData());
+  if (setup.desktopOnly && !desktopAvailable)
+    throw new Error("Open Claude Desktop once before setting it up with Kimchi.");
+  const migration = Boolean(legacy && previous.cliSetup !== "none" && !setup.desktopOnly);
+  if (migration && !setup.mode && !setup.chooseMode)
+    throw new Error(
+      "Choose --mode plan or --mode usage-based to replace the split Claude configuration.",
+    );
+  const mode =
+    setup.mode ??
+    current?.mode ??
+    (setup.renew ? "plan" : undefined) ??
+    (migration ? await setup.chooseMode?.("plan") : legacy ? "plan" : await setup.chooseMode?.()) ??
+    "usage-based";
+  if (setup.desktopOnly && current?.clients.code && current.mode !== mode)
+    throw new Error("Use kimchi bridge setup to change the shared Claude mode.");
+  if (mode === "usage-based" && (setup.renew || setup.provider !== undefined))
+    throw new Error("--provider and --reauthorize require --mode plan.");
+  if (mode === "plan" && !setup.acquire && !setup.store)
+    throw new Error("Claude plan setup requires macOS and Claude Code.");
+
+  // Check an explicit override before refreshing any credential or fetching the catalog.
+  const override = process.env.KIMCHI_BASE_URL !== undefined ? sharedClaudeUpstream("") : undefined;
+  const kimchi = await sharedKimchiAuth();
+  const upstream = override ?? sharedClaudeUpstream(kimchi.apiUrl, current?.upstream);
+  const localKey =
+    current?.localKey ?? `${CLAUDE_LOCAL_KEY_PREFIX}${randomBytes(32).toString("base64url")}`;
+  const plan = current?.mode === "plan" ? current : undefined;
+  const bindingChanged = Boolean(
+    plan && (plan.kimchiIdentity !== kimchi.identity || plan.upstream !== upstream),
+  );
+  const legacyTargetChanged = Boolean(legacy && upstream !== DESKTOP_OAUTH_UPSTREAM);
+  const legacyOrganizationChanged = Boolean(
+    legacy &&
+      previous.organizationId &&
+      (kimchi.auth.kind !== "sso" || previous.organizationId !== kimchi.auth.organizationId),
+  );
+  const oldId = planCredentialId(previous);
+  const files = snapshotFiles();
+  const clients = { code: !setup.desktopOnly || Boolean(current?.clients.code), desktop: false };
+  let routing: ClaudeRouting;
+  let claudeModels: GatewayModel[];
+  let usageModels: GatewayModel[] | undefined;
+  let subscriptionAvailable = false;
+  let stagedId: string | undefined;
+  let verification: string | undefined;
+  let restarting = false;
+  try {
+    if (mode === "usage-based" || !setup.desktopOnly) {
+      usageModels = await fetchModels(upstream, sharedUsageHeaders(kimchi.auth));
+      subscriptionAvailable = hasUsableChatGPTLogin();
+    }
+    if (mode === "plan") {
+      if (kimchi.auth.kind === "api-key" && !isKimchiKey(kimchi.auth.key))
+        throw new Error("Claude plan setup requires a saved Kimchi API key or Kimchi SSO sign-in.");
+      if (bindingChanged && !setup.renew && !setup.provider && !setup.chooseProvider)
+        throw new Error(
+          "The Kimchi account or gateway changed. Choose a provider and reauthorize the Claude plan.",
+        );
+      const provider = (
+        setup.provider ??
+        (bindingChanged && !setup.renew ? undefined : plan?.provider) ??
+        (legacy && !legacyTargetChanged ? DESKTOP_OAUTH_PROVIDER : await setup.chooseProvider?.())
+      )?.trim();
+      if (!provider) throw new Error("Choose a Claude subscription provider with --provider NAME.");
+      const reusable =
+        !bindingChanged &&
+        !legacyTargetChanged &&
+        !legacyOrganizationChanged &&
+        (!plan || provider === plan.provider);
+      if (setup.renew && current?.clients.code)
+        onMessage?.(
+          "Claude Code and Claude Desktop will use the replacement Claude authorization.",
+        );
+      const prepared = await prepareDesktopSubscription({
+        previous: reusable ? (plan ?? legacy) : undefined,
+        renew: Boolean(setup.renew),
+        kimchiAuth: kimchi.auth,
+        route: { upstream, provider, localKey },
+        store,
+        acquire:
+          setup.acquire ??
+          (async () => {
+            throw new Error(
+              "Open a terminal with Claude Code installed to authorize the Claude plan.",
+            );
+          }),
+      });
+      if (!prepared) throw new Error("Claude plan setup did not complete.");
+      const { models, credentialId } = prepared;
+      if (credentialId !== oldId) stagedId = credentialId;
+      const shouldVerify = await setup.verify?.();
+      const movingPlan = Boolean(plan && plan.upstream !== upstream) || legacyTargetChanged;
+      if (movingPlan && !shouldVerify)
+        throw new Error(
+          "A live inference check is required to move a saved Claude plan to another gateway.",
+        );
+      verification = "Claude plan inference unverified (live check skipped).";
+      if (shouldVerify) {
+        const probe = new Request(`http://127.0.0.1:${port}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${localKey}`, "anthropic-version": "2023-06-01" },
+          body: JSON.stringify({
+            model: models[0].id,
+            max_tokens: 8,
+            messages: [{ role: "user", content: "Reply OK." }],
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const response = await desktopOAuthHandler(
+          {
+            localKey,
+            subscriptionToken: () => store.get(credentialId),
+            kimchiAuth: async () => kimchi.auth,
+          },
+          models,
+          upstream,
+          undefined,
+          provider,
+        )(probe);
+        await response.body?.cancel().catch(() => {});
+        if (response.status === 429 && !movingPlan)
+          verification = "Claude plan inference unverified (HTTP 429).";
+        else if (!response.ok)
+          throw new Error(
+            `Claude plan check returned HTTP ${response.status}. The previous setup was kept.`,
+          );
+        else verification = "Claude plan inference verified.";
+      }
+      routing = {
+        mode,
+        upstream,
+        localKey,
+        clients,
+        provider,
+        models,
+        credentialId,
+        kimchiIdentity: kimchi.identity,
+      };
+      claudeModels = models.map(({ id, display_name }) => ({
+        slug: id,
+        display_name,
+        limits: usageModels?.find(({ slug }) => slug === id)?.limits ?? {
+          context_window: 0,
+          max_output_tokens: 0,
+        },
+      }));
+    } else {
+      claudeModels = usageModels!;
+      routing = {
+        mode,
+        upstream,
+        localKey,
+        clients,
+        models: claudeModels.map(({ slug, display_name }) => ({
+          id: slug,
+          display_name: display_name || slug,
+          type: "model",
+        })),
+      };
+    }
+    const base = desktopBaseUrl(port, undefined);
+    const snapshots = { ...previous.previous };
+    const wrote = { ...previous.wrote };
+    if (!setup.desktopOnly && usageModels) {
+      const codexCatalog = buildCodexCatalog(usageModels, subscriptionAvailable);
+      if (!codexCatalog.models.length)
+        throw new Error("the gateway model list has no models usable with the saved sign-in");
+      files.capture(claudeSettingsPath());
+      const claude = writeClaudeConfig(
+        base,
+        localKey,
+        sharedClaudeModelEnv(claudeModels, mode),
+        claudeModels,
+        wrote.claude,
+        snapshots.claude,
+        wrote.picker,
+      );
+      snapshots.claude = { ...claude.previous, ...snapshots.claude };
+      if (snapshots.picker === undefined) snapshots.picker = claude.pickerPrevious;
+      wrote.claude = claude.wrote;
+      if (claude.pickerWrote) wrote.picker = claude.pickerWrote;
+      if (!loadCredential() && kimchi.auth.kind === "sso") {
+        // Codex keeps using its existing refreshable gateway sign-in.
+        const seed = loadCredential(sharedSsoPath());
+        if (seed) {
+          files.capture(credentialPath());
+          saveCredential(seed);
+        }
+      }
+      files.capture(codexConfigPath());
+      files.capture(codexCatalogPath());
+      const codex = new CodexInstallation().apply({
+        baseUrl: `http://127.0.0.1:${port}/openai/v1`,
+        bearer: PROXY_PLACEHOLDER,
+        modelSlug: resolveMainModel(
+          usageModels.filter((model) => codexCatalog.routes[model.slug] !== undefined),
+        ).slug,
+        models: usageModels,
+        subscriptionAvailable,
+      });
+      if (snapshots.codexTopLevel === undefined) snapshots.codexTopLevel = codex.topLevel ?? [];
+    }
+    if (desktopAvailable) {
+      const original = desktopShowsOwnEntry() ? snapshots.claudeDesktop : undefined;
+      const snapshot = writeClaudeDesktopConfig(
+        base,
+        claudeModels,
+        { name: DESKTOP_LIBRARY_ENTRY, apiKey: localKey },
+        files.capture,
+      );
+      if (snapshot) {
+        snapshots.claudeDesktop = original ?? snapshot;
+        clients.desktop = true;
+      } else if (setup.desktopOnly || current?.clients.desktop || legacy) {
+        throw new Error("The selected gateway has no Claude models for Desktop.");
+      }
+    }
+    const next: GatewayState = {
+      ...previous,
+      enabled: true,
+      mode: "proxy",
+      port,
+      claudeRouting: routing,
+      organizationId: kimchi.auth.kind === "sso" ? kimchi.auth.organizationId : undefined,
+      desktopSubscription: undefined,
+      previous: snapshots,
+      wrote,
+      cliSetup: setup.desktopOnly
+        ? previous.enabled && previous.cliSetup !== "none"
+          ? "preserve"
+          : "none"
+        : undefined,
+    };
+    files.capture(gatewayStatePath());
+    if (process.env.KIMCHI_BRIDGE_DAEMON !== "0") {
+      const active = await health(port);
+      if (active.ok && !active.sharedClaude) {
+        restarting = true;
+        await stopOldGateway(port);
+        delete next.pid;
+      }
+    }
+    saveGatewayState(next);
+    restarting = true;
+    const running = await startEnabledGateway(next);
+    restarting = false;
+    if (oldId && oldId !== planCredentialId(next))
+      await store
+        .remove(oldId)
+        .catch(() =>
+          onMessage?.("The previous Claude token could not be removed from macOS Keychain."),
+        );
+    if (verification) onMessage?.(verification);
+    const enrolled = [clients.code && "Claude Code", clients.desktop && "Claude Desktop"]
+      .filter(Boolean)
+      .join(" and ");
+    onMessage?.(`Claude ${mode} mode configured for ${enrolled} through ${upstream}.`);
+    if (clients.desktop) onMessage?.("Quit and reopen Claude Desktop to load the configuration.");
+    return { mode: "proxy", port: loadGatewayState().port ?? port, ...running };
+  } catch (error) {
+    try {
+      files.restore();
+    } finally {
+      if (stagedId) await store.remove(stagedId).catch(() => {});
+      if (restarting && previous.enabled) await startEnabledGateway(previous).catch(() => {});
+    }
+    throw error;
+  }
 }
 
 export async function setupClaudeDesktop(
@@ -2198,14 +2582,18 @@ export async function disable(
     previous: undefined,
     wrote: undefined,
     desktopSubscription: undefined,
+    claudeRouting: undefined,
   });
-  try {
-    deleteCredential(desktopSsoPath());
-  } catch {
-    onMessage?.("The saved Desktop copy of the Kimchi SSO sign-in could not be removed.");
+  for (const path of [desktopSsoPath(), sharedSsoPath()]) {
+    try {
+      deleteCredential(path);
+    } catch {
+      onMessage?.("A bridge copy of the Kimchi SSO sign-in could not be removed.");
+    }
   }
-  if (state.desktopSubscription)
-    await store.remove(state.desktopSubscription.credentialId).catch(() => {
+  const id = planCredentialId(state);
+  if (id)
+    await store.remove(id).catch(() => {
       onMessage?.("The Desktop subscription token could not be removed from macOS Keychain.");
     });
   onMessage?.("Gateway disabled. Claude Code and Codex use their own providers again.");
@@ -2223,14 +2611,35 @@ export interface GatewayStatus {
   running: boolean;
   region?: string;
   organizationId?: string;
+  claude?: {
+    mode: ClaudeMode;
+    upstream: string;
+    clients: ClaudeRouting["clients"];
+    reauthorizationNeeded?: boolean;
+  };
 }
 
-export async function status(): Promise<GatewayStatus> {
+export async function status(store = desktopTokenStore): Promise<GatewayStatus> {
   const state = loadGatewayState();
   const port = state.mode === "direct" ? undefined : gatewayPort(state);
   const probe = port === undefined ? undefined : await health(port);
+  const routing = state.claudeRouting;
+  const claude = routing && {
+    mode: routing.mode,
+    upstream: routing.upstream,
+    clients: routing.clients,
+    ...(routing.mode === "plan"
+      ? {
+          reauthorizationNeeded: !(await store
+            .get(routing.credentialId)
+            .then((token) => token && isSetupToken(token))
+            .catch(() => false)),
+        }
+      : {}),
+  };
   return {
     enabled: state.enabled === true,
+    ...(claude ? { claude } : {}),
     mode: state.mode,
     ...(port === undefined ? {} : { port }),
     pid: probe?.pid,
