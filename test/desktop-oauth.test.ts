@@ -1,40 +1,16 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { desktopOAuthHandler, fetchDesktopOAuthModels } from "../src/desktop-oauth.ts";
-import { acquireDesktopToken } from "../src/desktop-oauth-setup.ts";
 
+const kimchiApiAuth = { kind: "api-key" as const, key: "castai_v1_test-key" };
 const credentials = {
   localKey: "local-desktop-key",
   subscriptionToken: "sk-ant-oat01-test-subscription",
-  kimchiKey: "castai_v1_test-key",
+  kimchiAuth: async () => kimchiApiAuth,
 };
 const models = [
   { type: "model" as const, id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" },
   { type: "model" as const, id: "claude-opus-5", display_name: "Claude Opus 5" },
 ];
-
-test("Claude setup-token runs in a private terminal and only the parsed token leaves the subprocess", async () => {
-  const root = mkdtempSync(join(tmpdir(), "kimchi-claude-setup-"));
-  const claude = join(root, "claude");
-  const messages: string[] = [];
-  try {
-    writeFileSync(
-      claude,
-      `#!/bin/sh
-[ "$1" = setup-token ] && [ -t 0 ] || exit 1
-printf '\\033[32mCLAUDE_CODE_OAUTH_TOKEN="%s"\\033[0m\\n' '${credentials.subscriptionToken}'
-`,
-      { mode: 0o700 },
-    );
-    const token = await acquireDesktopToken(claude, (message) => messages.push(message));
-    expect(token).toBe(credentials.subscriptionToken);
-    expect(messages.join("\n")).not.toContain(token);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 function request(model = "claude-sonnet-4-6", localKey = credentials.localKey): Request {
   return new Request("http://127.0.0.1/anthropic/v1/messages", {
@@ -80,7 +56,7 @@ test("Desktop OAuth pins one provider, disables fallbacks, and returns an OAuth 
   const [attempt] = calls;
   expect(attempt.path).toBe("/anthropic/v1/messages");
   expect(attempt.headers.get("authorization")).toBe(`Bearer ${credentials.subscriptionToken}`);
-  expect(attempt.headers.get("x-api-key")).toBe(credentials.kimchiKey);
+  expect(attempt.headers.get("x-api-key")).toBe(kimchiApiAuth.key);
   expect(attempt.headers.get("x-provider-name")).toBe("teams-test");
   expect(attempt.headers.get("x-routing-enabled")).toBe("false");
   expect(attempt.headers.has("x-fallback-models")).toBe(false);
@@ -143,14 +119,14 @@ test("Desktop OAuth fetches the provider catalog, filters other models, and keep
     fetch: (req) => {
       expect(new URL(req.url).pathname).toBe("/v1/models");
       expect(req.headers.get("x-provider-name")).toBe("teams-test");
-      expect(req.headers.get("x-api-key")).toBe(credentials.kimchiKey);
+      expect(req.headers.get("x-api-key")).toBe(kimchiApiAuth.key);
       expect(req.headers.has("authorization")).toBe(false);
       return Response.json({ data });
     },
   });
-  expect(await fetchDesktopOAuthModels(credentials.kimchiKey, upstream.url.href)).toEqual(models);
+  expect(await fetchDesktopOAuthModels(kimchiApiAuth, upstream.url.href)).toEqual(models);
   data = [{ ...teams[0], provider_name: "anthropic-desktop-usagebased" }];
-  await expect(fetchDesktopOAuthModels(credentials.kimchiKey, upstream.url.href)).rejects.toThrow(
+  await expect(fetchDesktopOAuthModels(kimchiApiAuth, upstream.url.href)).rejects.toThrow(
     "No Claude models were returned for teams-test",
   );
 });

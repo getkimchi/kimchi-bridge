@@ -33,6 +33,7 @@ import {
 } from "./platform.ts";
 import {
   bearerToken,
+  deleteCredential,
   endpointsForCredential,
   ensureFresh,
   gatewayHeaders,
@@ -47,9 +48,11 @@ import { billingTags, noteSideCall, readResponseId, recordTag } from "./request-
 import { inspectRequest, requestModel } from "./request-body.ts";
 import { keyHeaders, planProxyAuth } from "./proxy-auth.ts";
 import {
+  type DesktopGatewayAuth,
   DESKTOP_OAUTH_PATH,
   DESKTOP_OAUTH_UPSTREAM,
   desktopOAuthHandler,
+  isKimchiKey,
 } from "./desktop-oauth.ts";
 import {
   type DesktopSubscription,
@@ -1136,6 +1139,7 @@ export interface HealthInfo {
   pid?: number;
   port: number;
   desktopSubscription?: boolean;
+  desktopSso?: boolean;
 }
 
 export async function health(port: number, timeoutMs = 250): Promise<HealthInfo> {
@@ -1148,6 +1152,7 @@ export async function health(port: number, timeoutMs = 250): Promise<HealthInfo>
       service?: string;
       pid?: number;
       desktopSubscription?: boolean;
+      desktopSso?: boolean;
     } | null;
     if (body?.service !== HEALTH_MARKER) return { ok: false, port };
     return {
@@ -1156,6 +1161,7 @@ export async function health(port: number, timeoutMs = 250): Promise<HealthInfo>
       pid: body.pid,
       port,
       ...(body.desktopSubscription ? { desktopSubscription: true } : {}),
+      ...(body.desktopSso ? { desktopSso: true } : {}),
     };
   } catch {
     return { ok: false, port };
@@ -1481,6 +1487,30 @@ export async function proxyRequest(
   return new Response(reply, { status: response.status, headers });
 }
 
+function desktopSsoPath(): string {
+  return join(stateRoot(), "desktop-kimchi-sso.json");
+}
+
+async function desktopKimchiAuth(adopt = false): Promise<DesktopGatewayAuth | undefined> {
+  const saved = kimchiSignIn();
+  if (llmBaseFor(saved.apiUrl) !== DESKTOP_OAUTH_UPSTREAM) return;
+  if (saved.token && !saved.organizationId && isKimchiKey(saved.token))
+    return { kind: "api-key", key: saved.token };
+
+  const kimchi = seedFromKimchi();
+  if (!kimchi?.orgId || endpointsForCredential(kimchi).llmBaseUrl !== DESKTOP_OAUTH_UPSTREAM)
+    return;
+  // Keep the Desktop copy separate so enrolling this client does not change gateway auth for the CLIs.
+  const path = desktopSsoPath();
+  const stored = loadCredential(path);
+  const sameSignIn = stored?.orgId === kimchi.orgId && stored.actorId === kimchi.actorId;
+  if (adopt && (!sameSignIn || stored.expires < kimchi.expires)) saveCredential(kimchi, path);
+  else if (!sameSignIn) return;
+  const credential = await ensureFresh(AbortSignal.timeout(15_000), path);
+  const bearer = bearerToken(credential);
+  if (bearer && credential.orgId) return { kind: "sso", bearer, organizationId: credential.orgId };
+}
+
 function desktopSubscriptionRoute(store: DesktopTokenStore) {
   let credential: { id: string; token?: Promise<string | undefined> } | undefined;
   return async (request: Request): Promise<Response> => {
@@ -1489,11 +1519,10 @@ function desktopSubscriptionRoute(store: DesktopTokenStore) {
     if (!config) return new Response("Desktop subscription mode is disabled.\n", { status: 404 });
     if (credential?.id !== config.credentialId) credential = { id: config.credentialId };
     const current = credential;
-    const saved = kimchiSignIn();
     return desktopOAuthHandler(
       {
         localKey: config.localKey,
-        kimchiKey: llmBaseFor(saved.apiUrl) === DESKTOP_OAUTH_UPSTREAM ? (saved.token ?? "") : "",
+        kimchiAuth: () => desktopKimchiAuth(),
         subscriptionToken: async () => {
           const pending = (current.token ??= store.get(current.id).catch(() => undefined));
           const value = await pending;
@@ -1556,6 +1585,7 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
               pid: process.pid,
               port: server?.port ?? candidate,
               desktopSubscription: true,
+              desktopSso: true,
               region: current?.region,
               organizationId: current?.organizationId,
             });
@@ -1683,7 +1713,7 @@ export interface EnableResult {
 
 type DesktopSetup = Omit<
   Parameters<typeof prepareDesktopSubscription>[0],
-  "previous" | "kimchiKey"
+  "previous" | "kimchiAuth"
 >;
 
 function lockGatewaySetup(): Disposable {
@@ -1716,7 +1746,7 @@ async function configureDesktop(
       subscription = await prepareDesktopSubscription({
         ...setup,
         previous: subscription,
-        kimchiKey: saved.token ?? "",
+        kimchiAuth: await desktopKimchiAuth(true),
       });
     } else if (required) {
       throw new Error("Claude Desktop subscription setup requires llm.kimchi.dev.");
@@ -1724,7 +1754,7 @@ async function configureDesktop(
   }
   if (required && !subscription)
     throw new Error(
-      "Claude Desktop setup requires a saved Kimchi API key with access to the subscription catalog.",
+      "Claude Desktop setup requires a saved Kimchi API key or Kimchi SSO sign-in with access to the subscription catalog.",
     );
 
   // Keep the first snapshot across re-enables so disable restores the original profile.
@@ -1774,7 +1804,7 @@ async function startEnabledGateway(
     return { daemon: (await health(port)).ok ? "running" : "off", service: null };
   if (state.desktopSubscription) {
     const current = await health(port);
-    if (current.ok && !current.desktopSubscription) {
+    if (current.ok && !current.desktopSso) {
       stop();
       for (let i = 0; i < 30 && (await health(port)).ok; i++)
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -1983,6 +2013,11 @@ export async function disable(
     wrote: undefined,
     desktopSubscription: undefined,
   });
+  try {
+    deleteCredential(desktopSsoPath());
+  } catch {
+    onMessage?.("The saved Desktop copy of the Kimchi SSO sign-in could not be removed.");
+  }
   if (state.desktopSubscription)
     await store.remove(state.desktopSubscription.credentialId).catch(() => {
       onMessage?.("The Desktop subscription token could not be removed from macOS Keychain.");

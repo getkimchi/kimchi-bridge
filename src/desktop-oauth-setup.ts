@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
+  type DesktopGatewayAuth,
   type DesktopOAuthModel,
   DESKTOP_OAUTH_UPSTREAM,
   fetchDesktopOAuthModels,
-  isKimchiKey,
   isSetupToken,
   setupTokens,
 } from "./desktop-oauth.ts";
@@ -182,20 +182,22 @@ export async function acquireDesktopToken(
 
 export async function prepareDesktopSubscription(options: {
   previous?: DesktopSubscription;
-  kimchiKey: string;
+  kimchiAuth: DesktopGatewayAuth | undefined;
   renew: boolean;
   loadModels?: typeof fetchDesktopOAuthModels;
   acquire: () => Promise<string>;
   store: DesktopTokenStore;
 }): Promise<DesktopSubscription | undefined> {
-  const { previous, kimchiKey, renew, acquire, store } = options;
-  if (!isKimchiKey(kimchiKey)) {
+  const { previous, kimchiAuth, renew, acquire, store } = options;
+  if (!kimchiAuth) {
     if (previous || renew)
-      throw new Error("Desktop subscription mode requires a saved Kimchi API key.");
+      throw new Error(
+        "Claude Desktop subscription setup requires a saved Kimchi API key or Kimchi SSO sign-in.",
+      );
     return;
   }
   const models = await (options.loadModels ?? fetchDesktopOAuthModels)(
-    kimchiKey,
+    kimchiAuth,
     DESKTOP_OAUTH_UPSTREAM,
     !previous && !renew,
   );
