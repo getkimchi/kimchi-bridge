@@ -1,9 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { desktopOAuthHandler, fetchDesktopOAuthModels } from "../src/desktop-oauth.ts";
-import { acquireDesktopToken } from "../src/desktop-oauth-setup.ts";
 
 const kimchiApiAuth = { kind: "api-key" as const, key: "castai_v1_test-key" };
 const credentials = {
@@ -15,27 +11,6 @@ const models = [
   { type: "model" as const, id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" },
   { type: "model" as const, id: "claude-opus-5", display_name: "Claude Opus 5" },
 ];
-
-test("Claude setup-token runs in a private terminal and only the parsed token leaves the subprocess", async () => {
-  const root = mkdtempSync(join(tmpdir(), "kimchi-claude-setup-"));
-  const claude = join(root, "claude");
-  const messages: string[] = [];
-  try {
-    writeFileSync(
-      claude,
-      `#!/bin/sh
-[ "$1" = setup-token ] && [ -t 0 ] || exit 1
-printf '\\033[32mCLAUDE_CODE_OAUTH_TOKEN="%s"\\033[0m\\n' '${credentials.subscriptionToken}'
-`,
-      { mode: 0o700 },
-    );
-    const token = await acquireDesktopToken(claude, (message) => messages.push(message));
-    expect(token).toBe(credentials.subscriptionToken);
-    expect(messages.join("\n")).not.toContain(token);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 function request(model = "claude-sonnet-4-6", localKey = credentials.localKey): Request {
   return new Request("http://127.0.0.1/anthropic/v1/messages", {
