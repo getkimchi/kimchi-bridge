@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { parse as parseYaml, parseDocument, YAMLMap, YAMLSeq } from "yaml";
 import {
   installOmpExtension,
@@ -125,6 +125,56 @@ test("an image-capable feed model keeps image input, and older OMP is refused", 
       stderr: "",
     })).apply({ baseUrl, models: feed, chatGPTAvailable: false }),
   ).rejects.toThrow("requires OMP 19.4.9");
+});
+
+test("a field the feed adds to a managed row updates in place and still restores", async () => {
+  const omp = new OmpInstallation(env, runner());
+  const first = await omp.apply({ baseUrl, models: feed, chatGPTAvailable: true });
+  // The feed gains image input: applyModel appends the new key after the row's existing keys
+  // while the snapshot's model keeps its own order, which must never read as a user edit.
+  const visionFeed = feed.map((model) =>
+    model.slug === "auto" ? { ...model, input_modalities: ["text", "image"] } : model,
+  );
+  const gained = await omp.apply({
+    baseUrl,
+    models: visionFeed,
+    previous: first,
+    chatGPTAvailable: true,
+  });
+  expect(gained?.models.find((model) => model.id === "auto")?.input).toEqual(["text", "image"]);
+  const third = await omp.apply({
+    baseUrl,
+    models: visionFeed,
+    previous: gained,
+    chatGPTAvailable: true,
+  });
+  expect(third).toBeDefined();
+  omp.restore(third!);
+  expect((provider(third!.path).models as unknown[] | undefined) ?? []).toEqual([]);
+});
+
+test("restore leaves a repointed provider's transport and auth alone", async () => {
+  const omp = new OmpInstallation(env, runner());
+  const snapshot = await omp.apply({ baseUrl, models: feed, chatGPTAvailable: true });
+  const path = join(env.PI_CODING_AGENT_DIR!, "models.yml");
+  const doc = parseDocument(readFileSync(path, "utf8"));
+  const repointed = (doc.get("providers") as YAMLMap).get("openai-codex") as YAMLMap;
+  repointed.set("baseUrl", "https://elsewhere.example/v1");
+  writeFileSync(path, String(doc));
+
+  omp.restore(snapshot!);
+
+  // The person's replacement provider keeps the transport and auth values it reused; only
+  // the bridge's own rows are gone.
+  const after = parseYaml(readFileSync(path, "utf8")) as {
+    providers: { "openai-codex"?: Record<string, unknown> };
+  };
+  expect(after.providers["openai-codex"]).toMatchObject({
+    baseUrl: "https://elsewhere.example/v1",
+    api: "openai-codex-responses",
+    auth: "oauth",
+  });
+  expect((after.providers["openai-codex"]?.models as unknown[] | undefined) ?? []).toEqual([]);
 });
 
 test("a nonempty environment Codex bearer is preserved without requiring a JWT shape", async () => {
@@ -268,6 +318,10 @@ test("repoint rewrites the endpoint and touches nothing else", async () => {
 
 test("agent directory honors explicit paths, config roots, and named-profile refusal", () => {
   expect(ompAgentDir({ PI_CODING_AGENT_DIR: "/tmp/custom-agent" })).toBe("/tmp/custom-agent");
+  // A relative override resolves against the working directory, so a later disable from
+  // another directory still finds the managed models.yml.
+  expect(ompAgentDir({ PI_CODING_AGENT_DIR: "relative/agent" })).toBe(resolve("relative/agent"));
+  expect(isAbsolute(ompAgentDir({ PI_CODING_AGENT_DIR: "relative/agent" }))).toBe(true);
   expect(ompAgentDir({ KIMCHI_BRIDGE_CONFIG_HOME: "/tmp/home" })).toBe("/tmp/home/.omp/agent");
   expect(() => ompAgentDir({ PI_PROFILE: "work" })).toThrow("named OMP profiles");
   expect(() => ompAgentDir({ OMP_PROFILE: "work" })).toThrow("named OMP profiles");
@@ -284,6 +338,17 @@ test("auth-listing errors never provide a fallback that would mask stored OAuth"
     "login state is unavailable",
   );
   expect(() => readFileSync(path)).toThrow();
+});
+
+test("an unsupported OMP reports the version requirement before its login state", async () => {
+  const installation = new OmpInstallation(env, async (args) =>
+    args[1] === "--version"
+      ? { code: 0, stdout: "omp/18.0.0", stderr: "" }
+      : { code: 1, stdout: "", stderr: "account store unavailable" },
+  );
+  await expect(installation.apply({ baseUrl, models: feed })).rejects.toThrow(
+    "Kimchi gateway support requires OMP 19.4.9",
+  );
 });
 
 test("named profiles are rejected before any configuration is written", () => {

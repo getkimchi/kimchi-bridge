@@ -316,7 +316,7 @@ test("OMP without a ChatGPT account gets the ordinary models through the proxy p
   ]);
 });
 
-test("an OMP-only ChatGPT login gives the feed's chatgpt models their subscription routes", async () => {
+test("an OMP-only ChatGPT login lists the subscription models for OMP, not Codex CLI", async () => {
   fakeOmpCli(true);
   kimchiKey("castai_v1_key");
   // No ~/.codex/auth.json is written: only OMP holds the ChatGPT login, as in the container.
@@ -326,9 +326,7 @@ test("an OMP-only ChatGPT login gives the feed's chatgpt models their subscripti
     { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
   ]);
   await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" }, undefined, null);
-  const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
-  expect(catalog.routes["gpt-6.2-sol"]).toBe("kimchi-dev/openai-codex");
-  expect(catalog.routes.auto).toBe("kimchi-dev/openai-codex");
+  // OMP presents its own OAuth, so its picker keeps the chatgpt rows and their auth.
   expect(ompRows().map((row) => row.id)).toEqual([
     "minimax-m3",
     "kimi-k2.6",
@@ -340,6 +338,54 @@ test("an OMP-only ChatGPT login gives the feed's chatgpt models their subscripti
     readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
   );
   expect(installed.providers["openai-codex"]).toMatchObject({ auth: "oauth" });
+  // Codex CLI has no ChatGPT token to present: its catalogue drops the subscription row, and
+  // auto rides the ordinary route, where its per-request choice adapts to the missing login.
+  const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
+  expect(catalog.routes["gpt-6.2-sol"]).toBeUndefined();
+  expect(catalog.routes.auto).toBe("kimchi-dev");
+});
+
+test("a Codex-only ChatGPT login lists the subscription models for Codex, not OMP", async () => {
+  fakeOmpCli(false);
+  kimchiKey("castai_v1_key");
+  chatGPTLogin();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" }, undefined, null);
+  const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
+  expect(catalog.routes["gpt-6.2-sol"]).toBe("kimchi-dev/openai-codex");
+  expect(catalog.routes.auto).toBe("kimchi-dev/openai-codex");
+  // OMP cannot present Codex CLI's token: its picker keeps only the rows it can authenticate,
+  // through the proxy placeholder.
+  expect(ompRows().map((row) => row.id)).toEqual(["minimax-m3", "kimi-k2.6", "auto"]);
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers["openai-codex"]).toMatchObject({ apiKey: PROXY_PLACEHOLDER });
+  expect(installed.providers["openai-codex"].auth).toBeUndefined();
+});
+
+test("disable completes when OMP's config cannot be restored", async () => {
+  fakeOmpCli(true);
+  kimchiKey("castai_v1_key");
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const messages: string[] = [];
+  await enable(
+    { apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" },
+    (message) => messages.push(message),
+    null,
+  );
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "providers: [broken\n");
+  await disable((message) => messages.push(message));
+  expect(messages.some((message) => message.includes("OMP was not restored"))).toBe(true);
+  // The teardown still completed: the proxy mode is off and the state cleared.
+  expect(loadGatewayState().enabled).toBe(false);
 });
 
 test("an existing Codex override warns and leaves OMP config untouched while other clients are enabled", async () => {

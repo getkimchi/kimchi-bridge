@@ -7,7 +7,7 @@
 // src/integrations/claude-code.ts, codex.ts).
 import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { isMap, isSeq, parseDocument, YAMLMap, YAMLSeq } from "yaml";
 import type { GatewayModel } from "./gateway.ts";
 import { compareVersions, validVersion } from "./install.ts";
@@ -73,7 +73,9 @@ async function runOmp(
 export function ompAgentDir(env: Record<string, string | undefined>): string {
   if (env.PI_PROFILE || env.OMP_PROFILE)
     throw new Error("named OMP profiles are not supported for Kimchi gateway setup");
-  if (env.PI_CODING_AGENT_DIR) return env.PI_CODING_AGENT_DIR;
+  // Absolute, like OMP itself resolves it: a relative value would make the snapshot's
+  // models.yml path depend on the working directory the disable later runs from.
+  if (env.PI_CODING_AGENT_DIR) return resolve(env.PI_CODING_AGENT_DIR);
   const home = env.KIMCHI_BRIDGE_CONFIG_HOME ?? homedir();
   const config = env.PI_CONFIG_DIR || ".omp";
   return join(isAbsolute(config) ? config : join(home, config), "agent");
@@ -141,9 +143,11 @@ export class OmpInstallation {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
-    const chatGPTAvailable = options.chatGPTAvailable ?? (await this.hasChatGPTAuthorization());
+    // The version gate runs before the login probe: an older OMP must report the version
+    // requirement, not whatever the account listing fails with on a release without it.
     if (result.code !== 0 || !supportedVersion(result.stdout.trim()))
-      throw new Error("Kimi gateway support requires OMP 19.4.9 or newer");
+      throw new Error("Kimchi gateway support requires OMP 19.4.9 or newer");
+    const chatGPTAvailable = options.chatGPTAvailable ?? (await this.hasChatGPTAuthorization());
 
     const config = this.readConfig();
     const providers = mapAt(config.document, "providers");
@@ -224,8 +228,14 @@ export class OmpInstallation {
     // baseUrl: the provider block is left whole whenever any row survives, rather
     // than half-dismantled into a config OMP refuses to load.
     const remainingModels = provider.get("models");
-    if (!isSeq(remainingModels) || remainingModels.items.length === 0) {
-      if (provider.get("baseUrl") === snapshot.baseUrl) provider.delete("baseUrl");
+    // Only a provider still pointing at our endpoint is verifiably ours to dismantle: one the
+    // person repointed to another baseUrl may reuse our api and auth values deliberately,
+    // so its transport and auth stay even when every bridge-owned row is gone.
+    if (
+      (!isSeq(remainingModels) || remainingModels.items.length === 0) &&
+      provider.get("baseUrl") === snapshot.baseUrl
+    ) {
+      provider.delete("baseUrl");
       if (provider.get("api") === CODEX_API) provider.delete("api");
       if (snapshot.chatGPTAvailable) {
         if (provider.get("auth") === "oauth") provider.delete("auth");
@@ -370,7 +380,7 @@ function upsertModels(provider: YAMLMap, models: OmpModel[], previous: OmpModel[
     if (typeof id !== "string") continue;
     const was = previousById.get(id);
     if (was === undefined) continue; // the person's row: never touched
-    if (JSON.stringify(entry.toJSON()) !== JSON.stringify(was))
+    if (!sameModel(entry.toJSON(), was))
       throw new Error(`OMP's ${id} model was changed outside Kimchi gateway setup`);
     if (!nextById.has(id)) {
       drop.push(index);
@@ -397,6 +407,32 @@ function applyModel(entry: YAMLMap, model: OmpModel): void {
     if (model[key] === undefined) entry.delete(key);
     else entry.set(key, model[key]);
   }
+}
+
+/**
+ * Structural equality that ignores key order: applyModel appends a newly applicable field
+ * (a model gaining image input, say) at the end of its YAML row, while the snapshot's model
+ * keeps the literal's order — the bridge's own row must never read back as user-edited.
+ */
+function sameModel(current: unknown, recorded: OmpModel): boolean {
+  const sameValue = (a: unknown, b: unknown): boolean => {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b))
+      return a.length === b.length && a.every((item, index) => sameValue(item, b[index]));
+    if (a && b && typeof a === "object" && typeof b === "object") {
+      const keys = Object.keys(a);
+      return (
+        keys.length === Object.keys(b).length &&
+        keys.every(
+          (key) =>
+            key in (b as Record<string, unknown>) &&
+            sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
+        )
+      );
+    }
+    return false;
+  };
+  return sameValue(current, recorded);
 }
 
 /** Restricts OMP's picker to the bridge's models; a personal allow-list is left untouched with a warning. */
@@ -454,7 +490,7 @@ function removeOwnedModels(provider: YAMLMap, models: OmpModel[]): void {
     const id = entry.get("id");
     if (typeof id !== "string") continue;
     const was = models.find((model) => model.id === id);
-    if (was && JSON.stringify(entry.toJSON()) === JSON.stringify(was)) drop.push(index);
+    if (was && sameModel(entry.toJSON(), was)) drop.push(index);
   }
   for (const index of drop.reverse()) modelsNode.delete(index);
   if (modelsNode.items.length === 0) provider.delete("models");

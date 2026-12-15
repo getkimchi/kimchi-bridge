@@ -1656,6 +1656,13 @@ async function configureOmpGateway(
 }
 
 /**
+ * A harness the gateway wires onto its Responses surface, keyed by how it presents its own
+ * ChatGPT login. A chatgpt-routed row only authenticates through the harness's own login,
+ * so the subscription gate is computed per harness.
+ */
+type ChatGPTHarness = "codex" | "omp";
+
+/**
  * Route the CLIs through the Kimchi gateway via the local proxy, for every
  * sign-in: an OAuth credential (adopting Kimchi's own saved login into the
  * shared credential store when only that exists) or Kimchi's API key. The
@@ -1678,22 +1685,25 @@ export async function enable(
 
   let modelHeaders: Record<string, string>;
   let llmBase: string;
-  // A ChatGPT login on any client the bridge wires makes the feed's chatgpt-provider rows usable:
-  // Codex CLI's own store, or OMP's account listing. An absent or unreadable OMP state only
-  // leaves the Codex CLI's answer standing; `OmpInstallation.apply` still refuses to guess its
-  // own auth mode when OMP is installed but its state cannot be read.
+  // Each harness the gateway wires onto its Responses surface presents its own ChatGPT
+  // login — Codex CLI reads its auth.json, OMP holds its own OAuth store — and a
+  // chatgpt-routed row authenticates only through the harness's own login. A harness added
+  // later brings its own probe to this table and reads its gate the same way.
   let ompChatGPT: boolean | undefined;
   try {
     ompChatGPT = await ompHasChatGPTAuthorization();
   } catch {
     ompChatGPT = undefined;
   }
-  const anyChatGPTLogin = hasUsableChatGPTLogin() || ompChatGPT === true;
-  let subscriptionAvailable = false;
+  const chatGPTLogins: Record<ChatGPTHarness, () => boolean> = {
+    codex: () => hasUsableChatGPTLogin(),
+    omp: () => ompChatGPT === true,
+  };
+  let subscriptionBase = false;
   if (credential) {
     modelHeaders = gatewayHeaders(credential);
     llmBase = endpointsForCredential(credential).llmBaseUrl;
-    subscriptionAvailable = Boolean(credential.orgId && bearerToken(credential) && anyChatGPTLogin);
+    subscriptionBase = Boolean(credential.orgId && bearerToken(credential));
   } else {
     if (!signIn.token) throw new Error("run kimchi-bridge login before enabling the gateway");
     // The proxy reads Kimchi's saved sign-in; a key only in KIMCHI_API_KEY never reaches the daemon.
@@ -1709,12 +1719,14 @@ export async function enable(
       );
     modelHeaders = keyHeaders(saved);
     llmBase = base;
-    subscriptionAvailable = !saved.organizationId && anyChatGPTLogin;
+    subscriptionBase = !saved.organizationId;
   }
+  const subscriptionAvailable = (harness: ChatGPTHarness): boolean =>
+    subscriptionBase && chatGPTLogins[harness]();
 
   // Fetch the model list first: a failure leaves nothing written.
   const models = await fetchModels(llmBase, modelHeaders);
-  const codexCatalog = buildCodexCatalog(models, subscriptionAvailable);
+  const codexCatalog = buildCodexCatalog(models, subscriptionAvailable("codex"));
   if (!codexCatalog.models.length)
     throw new Error("the gateway model list has no models usable with the saved sign-in");
   const claude = writeClaudeConfig(
@@ -1733,11 +1745,13 @@ export async function enable(
       models.filter((model) => codexCatalog.routes[model.slug] !== undefined),
     ).slug,
     models,
-    subscriptionAvailable,
+    subscriptionAvailable: subscriptionAvailable("codex"),
   });
-  // OMP's picker mirrors the gateway feed: chatgpt-provider rows need a usable subscription
-  // login on some wired client, exactly as the Codex catalogue decides.
-  const ompFeed = models.filter((model) => chatgptFeedModelUsable(model, subscriptionAvailable));
+  // OMP's picker mirrors the gateway feed: chatgpt-provider rows need OMP's own subscription
+  // login, exactly as the Codex catalogue decides for Codex CLI's.
+  const ompFeed = models.filter((model) =>
+    chatgptFeedModelUsable(model, subscriptionAvailable("omp")),
+  );
   const ompSnapshot = await configureOmpGateway(
     {
       baseUrl: `http://127.0.0.1:${port}/openai/v1`,
@@ -1834,7 +1848,17 @@ export async function disable(onMessage?: (message: string) => void): Promise<vo
   restoreClaudeConfig(state.previous?.claude);
   restoreClaudePicker(state.previous?.picker);
   new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
-  if (state.previous?.omp) new OmpInstallation().restore(state.previous.omp);
+  if (state.previous?.omp) {
+    // One unreadable OMP config must not stop the teardown: the proxy would keep running and
+    // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
+    try {
+      new OmpInstallation().restore(state.previous.omp);
+    } catch (error) {
+      onMessage?.(
+        `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   if (state.previous?.claudeDesktop) {
     restoreClaudeDesktopConfig(state.previous.claudeDesktop);
     onMessage?.("Restart the Claude app to leave third-party mode.");

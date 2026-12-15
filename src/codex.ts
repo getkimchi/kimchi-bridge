@@ -10,9 +10,10 @@ export const CHATGPT_FEED_PROVIDER = "chatgpt";
 export const UNSUPPORTED_SUBSCRIPTION_MODEL = "gpt-5.3-codex";
 
 /**
- * Whether a feed model is usable at all: a chatgpt-provider row needs a ChatGPT login on some
- * wired client, and one slug the subscription backend cannot serve is never usable. The Codex
- * catalogue and OMP's model list both drop what this refuses.
+ * Whether a feed model is usable by the harness reading it: a chatgpt-provider row needs that
+ * harness's own ChatGPT login — each presents only its own — and one slug the subscription
+ * backend cannot serve is never usable. The Codex catalogue and OMP's model list each drop
+ * what this refuses under their own login state.
  */
 export function chatgptFeedModelUsable(
   model: GatewayModel,
