@@ -2603,6 +2603,29 @@ async function withSharedDaemon(
     port,
     claudeRouting: routing,
   });
+  if (routing.clients.code) {
+    mkdirSync(dirname(claudeSettingsPath()), { recursive: true });
+    writeFileSync(
+      claudeSettingsPath(),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}/anthropic`,
+          ANTHROPIC_AUTH_TOKEN: routing.localKey,
+          ANTHROPIC_MODEL: sharedModels[0].id,
+        },
+      }),
+    );
+    mkdirSync(dirname(codexConfigPath()), { recursive: true });
+    writeFileSync(
+      codexConfigPath(),
+      buildCodexToml(
+        `http://127.0.0.1:${port}/openai/v1`,
+        "kimchi-gateway",
+        "kimi-k2.6",
+        codexCatalogPath(),
+      ),
+    );
+  }
   const daemon = runDaemon({
     get: getToken,
     save: async () => {},
@@ -2612,6 +2635,14 @@ async function withSharedDaemon(
     for (let i = 0; i < 100 && !(await health(port + 1)).ok; i++) await Bun.sleep(10);
     expect((await health(port + 1)).ok).toBe(true);
     expect(loadGatewayState().claudeRouting).toEqual(routing);
+    if (routing.clients.code) {
+      expect(claudeEnv().ANTHROPIC_AUTH_TOKEN).toBe(routing.localKey);
+      expect(claudeEnv().ANTHROPIC_MODEL).toBe(sharedModels[0].id);
+      expect(claudeEnv().ANTHROPIC_BASE_URL).toBe(`http://127.0.0.1:${port + 1}/anthropic`);
+      expect(readFileSync(codexConfigPath(), "utf8")).toContain(
+        `http://127.0.0.1:${port + 1}/openai/v1`,
+      );
+    }
     await callback(`http://127.0.0.1:${port + 1}`);
   } finally {
     saveGatewayState({ ...loadGatewayState(), enabled: false });
@@ -2641,7 +2672,7 @@ test.each(["plan", "usage-based"] as const)(
       upstream,
       localKey: sharedKey,
       models: sharedModels,
-      clients: { code: false, desktop: false },
+      clients: { code: true, desktop: false },
       ...(mode === "plan"
         ? {
             provider: "fixture-plan",
@@ -2689,6 +2720,8 @@ test("shared setup validates the override and keeps the selected region as the d
   expect(sharedClaudeUpstream("https://app.eu.kimchi.dev/api")).toBe(process.env.KIMCHI_BASE_URL);
   process.env.KIMCHI_BASE_URL = "http://example.test";
   expect(() => sharedClaudeUpstream("https://app.eu.kimchi.dev/api")).toThrow("KIMCHI_BASE_URL");
+  process.env.KIMCHI_BASE_URL = "https:/example.test";
+  expect(() => sharedClaudeUpstream("https://app.eu.kimchi.dev/api")).toThrow("KIMCHI_BASE_URL");
   process.env.KIMCHI_BASE_URL = "https://identity:secret@example.test";
   expect(() => sharedClaudeUpstream("https://app.eu.kimchi.dev/api")).toThrow("KIMCHI_BASE_URL");
 });
@@ -2706,6 +2739,9 @@ test("shared noninteractive setup defaults to usage based and enrolls both Claud
   expect(desktopEntry().inferenceGatewayBaseUrl).toBe(claudeEnv().ANTHROPIC_BASE_URL);
   await setupSharedClaude({});
   expect(loadGatewayState().claudeRouting?.localKey).toBe(routing.localKey);
+  await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_shared-usage" });
+  expect(claudeEnv().ANTHROPIC_AUTH_TOKEN).toBe(routing.localKey);
+  expect(desktopEntry().inferenceGatewayApiKey).toBe(routing.localKey);
 });
 
 test("shared plan reauthorization preserves CLI settings and rolls back a rejected token", async () => {
@@ -2744,6 +2780,16 @@ test("shared plan reauthorization preserves CLI settings and rolls back a reject
   await setupSharedClaude(options);
   expect(acquired).toBe(1);
   const targeted = { desktopOnly: true, renew: true, store, acquire, verify: async () => true };
+  await expect(
+    setupSharedClaude({
+      ...targeted,
+      acquire: async () => {
+        throw new Error("Authorization canceled");
+      },
+    }),
+  ).rejects.toThrow("Authorization canceled");
+  expect(testRequests).toBe(0);
+  expect(loadGatewayState().claudeRouting).toEqual(first.claudeRouting);
   responseStatus = 403;
   await expect(setupSharedClaude(targeted)).rejects.toThrow("403");
   expect(testRequests).toBe(1);
@@ -2816,7 +2862,7 @@ test("shared setup restores an earlier Claude settings write if Codex configurat
   expect(loadGatewayState()).toEqual({});
 });
 
-test("shared setup requires a mode for an existing split setup and reuses a saved plan on migration", async () => {
+test("shared setup requires a mode and renews an unbound legacy plan during migration", async () => {
   desktopInstalled();
   kimchiKey("castai_v1_migration-key");
   const legacy = { localKey: "legacy-local-key", credentialId: "saved-plan", models: sharedModels };
@@ -2844,14 +2890,46 @@ test("shared setup requires a mode for an existing split setup and reuses a save
     { preconnect: originalFetch.preconnect },
   );
   try {
-    await setupSharedClaude({ mode: "plan", store });
+    await expect(setupSharedClaude({ mode: "plan", store })).rejects.toThrow("authorize");
+    await setupSharedClaude({
+      mode: "plan",
+      store,
+      acquire: async () => "sk-ant-oat01-renewed-plan",
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }
-  expect(loadGatewayState().claudeRouting).toMatchObject({
-    mode: "plan",
-    credentialId: legacy.credentialId,
-  });
+  expect(loadGatewayState().claudeRouting).toMatchObject({ mode: "plan" });
   expect(loadGatewayState().desktopSubscription).toBeUndefined();
-  expect(records.size).toBe(1);
+  expect([...records.values()]).toEqual(["sk-ant-oat01-renewed-plan"]);
+});
+
+test("shared usage-based requests use Kimchi SSO without a saved API key", async () => {
+  oauthCredential();
+  let calls = 0;
+  const upstream = server((request) => {
+    calls++;
+    expect(request.headers.get("authorization")).toBe("Bearer id-token");
+    expect(request.headers.get("x-castai-organization-id")).toBe(org);
+    expect(request.headers.has("x-api-key")).toBe(false);
+    return Response.json({ content: [] });
+  });
+  await withSharedDaemon(
+    {
+      mode: "usage-based",
+      upstream,
+      localKey: sharedKey,
+      models: sharedModels,
+      clients: { code: false, desktop: false },
+    },
+    async (url) => {
+      const response = await fetch(`${url}/anthropic/v1/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${sharedKey}` },
+        body: JSON.stringify({ model: sharedModels[0].id }),
+      });
+      expect(response.status).toBe(200);
+    },
+  );
+  expect(calls).toBe(1);
 });

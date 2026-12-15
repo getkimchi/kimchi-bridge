@@ -90,7 +90,10 @@ Keychain. Choose the Claude workspace you want both clients to use. The gateway
 uses only the selected subscription provider. If Anthropic rejects the
 authorization, the request fails without a usage-based fallback. At setup, you
 can approve one short inference check. Setup reports when inference is still
-unverified. Plan access depends on the selected workspace's policies.
+unverified. Plan access depends on the selected workspace's policies. When updating a split
+setup from an older bridge, confirm the new shared mode. Setup asks for fresh
+Claude authorization if it cannot verify that the legacy token belongs to the
+same Kimchi sign-in and subscription provider.
 
 Desktop-only setup updates the Desktop profile and leaves the CLI settings
 alone. Reauthorization replaces the shared Claude authorization, so Claude Code

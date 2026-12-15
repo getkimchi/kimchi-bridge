@@ -1405,8 +1405,17 @@ export function sharedClaudeUpstream(apiUrl: string, previous?: string): string 
   const override = process.env.KIMCHI_BASE_URL;
   if (override !== undefined) {
     try {
-      if (!override.trim()) throw new Error();
-      return normalizeEndpoint(override.trim(), "KIMCHI_BASE_URL");
+      const value = override.trim();
+      if (!value || value.includes("\\")) throw new Error();
+      const lower = value.toLowerCase();
+      for (const scheme of ["http:", "https:"]) {
+        if (
+          lower.startsWith(scheme) &&
+          (!lower.startsWith(`${scheme}//`) || lower[scheme.length + 2] === "/")
+        )
+          throw new Error();
+      }
+      return normalizeEndpoint(value, "KIMCHI_BASE_URL");
     } catch {
       throw new Error("KIMCHI_BASE_URL must be an HTTPS URL or a loopback HTTP URL.");
     }
@@ -1732,6 +1741,8 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
   const desktop = desktopSubscriptionRoute(store);
   for (let offset = 0; offset <= PORT_SCAN_SPAN; offset++) {
     const candidate = preferred + offset;
+    if (offset > 0 && state.cliSetup === "preserve" && state.claudeRouting?.clients.code)
+      throw new Error(`Port ${preferred} is in use. Free the port or rerun shared Claude setup.`);
     if ((await health(candidate)).ok) {
       // Our daemon is already listening, often the one `gateway enable` starts before it registers the service.
       // Both service managers wait 10 s before restarting, so their services wait for that daemon and then take the port.
@@ -1877,6 +1888,7 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
       const base = `http://127.0.0.1:${port}/anthropic`;
       if (state.claudeRouting) {
         rewriteSharedClaudePort(base, state.claudeRouting.localKey);
+        new CodexInstallation().rewriteGatewayPort(preferred, port);
       } else {
         writeClaudeConfig(base, PROXY_PLACEHOLDER);
       }
@@ -2159,11 +2171,10 @@ export async function setupSharedClaude(
     plan && (plan.kimchiIdentity !== kimchi.identity || plan.upstream !== upstream),
   );
   const legacyTargetChanged = Boolean(legacy && upstream !== DESKTOP_OAUTH_UPSTREAM);
-  const legacyOrganizationChanged = Boolean(
-    legacy &&
-      previous.organizationId &&
-      (kimchi.auth.kind !== "sso" || previous.organizationId !== kimchi.auth.organizationId),
-  );
+  const legacySso =
+    legacy && kimchi.auth.kind === "sso" ? loadCredential(desktopSsoPath()) : undefined;
+  const legacyIdentity =
+    legacySso && `sso:${legacySso.region}:${legacySso.orgId}:${legacySso.actorId ?? ""}`;
   const oldId = planCredentialId(previous);
   const files = snapshotFiles();
   const clients = { code: !setup.desktopOnly || Boolean(current?.clients.code), desktop: false };
@@ -2192,12 +2203,12 @@ export async function setupSharedClaude(
         (legacy && !legacyTargetChanged ? DESKTOP_OAUTH_PROVIDER : await setup.chooseProvider?.())
       )?.trim();
       if (!provider) throw new Error("Choose a Claude subscription provider with --provider NAME.");
-      const reusable =
-        !bindingChanged &&
-        !legacyTargetChanged &&
-        !legacyOrganizationChanged &&
-        (!plan || provider === plan.provider);
-      if (setup.renew && current?.clients.code)
+      const reusable = plan
+        ? !bindingChanged && provider === plan.provider
+        : !legacyTargetChanged &&
+          legacyIdentity === kimchi.identity &&
+          provider === DESKTOP_OAUTH_PROVIDER;
+      if ((setup.renew || !reusable) && current?.clients.code)
         onMessage?.(
           "Claude Code and Claude Desktop will use the replacement Claude authorization.",
         );
@@ -2289,6 +2300,14 @@ export async function setupSharedClaude(
       };
     }
     const base = desktopBaseUrl(port, undefined);
+    files.capture(gatewayStatePath());
+    if (process.env.KIMCHI_BRIDGE_DAEMON !== "0") {
+      const active = await health(port);
+      if (active.ok && !active.sharedClaude) {
+        restarting = true;
+        await stopOldGateway(port);
+      }
+    }
     const snapshots = { ...previous.previous };
     const wrote = { ...previous.wrote };
     if (!setup.desktopOnly && usageModels) {
@@ -2361,15 +2380,7 @@ export async function setupSharedClaude(
           : "none"
         : undefined,
     };
-    files.capture(gatewayStatePath());
-    if (process.env.KIMCHI_BRIDGE_DAEMON !== "0") {
-      const active = await health(port);
-      if (active.ok && !active.sharedClaude) {
-        restarting = true;
-        await stopOldGateway(port);
-        delete next.pid;
-      }
-    }
+    if (restarting) delete next.pid;
     saveGatewayState(next);
     restarting = true;
     const running = await startEnabledGateway(next);
@@ -2434,6 +2445,11 @@ export async function enable(
   desktopSetup?: DesktopSetup,
 ): Promise<EnableResult> {
   using _lock = lockGatewaySetup();
+  const previousState = loadGatewayState();
+  if (previousState.claudeRouting) {
+    const running = await startEnabledGateway(previousState);
+    return { mode: "proxy", port: loadGatewayState().port, ...running };
+  }
   // A stored credential exists (or can be adopted from Kimchi's) for OAuth
   // sign-ins; both carry an organization for the routing header.
   if (!loadCredential() && kimchiCredentialPath !== null) {
@@ -2441,7 +2457,6 @@ export async function enable(
     if (adopted && adopted.orgId) saveCredential(adopted);
   }
   const credential = loadCredential();
-  const previousState = loadGatewayState();
   const port = gatewayPort(previousState);
 
   let modelHeaders: Record<string, string>;

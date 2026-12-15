@@ -64,6 +64,20 @@ export class CodexInstallation {
     return snapshot.topLevel?.length ? snapshot : {};
   }
 
+  rewriteGatewayPort(previous: number, current: number): void {
+    const existing = this.readConfig();
+    const from = `base_url = "http://127.0.0.1:${previous}/openai/v1"`;
+    const to = `base_url = "http://127.0.0.1:${current}/openai/v1"`;
+    let inProvider = false;
+    const next = classifyTomlLines(existing)
+      .map(({ line, kind }) => {
+        if (kind !== "body") inProvider = line.trim() === `[model_providers.${CODEX_PROVIDER}]`;
+        return inProvider && line === from ? to : line;
+      })
+      .join("\n");
+    if (next !== existing) writeFileAtomic(this.configPath, next, 0o644);
+  }
+
   restore(snapshot: CodexSnapshot = {}): void {
     const existing = this.readConfig();
     if (!existing) return;
