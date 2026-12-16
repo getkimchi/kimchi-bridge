@@ -99,14 +99,33 @@ interface DiscoveryState {
   running?: Promise<void>;
   hydrating?: Promise<void>;
   hydrated?: boolean;
+  /** Per-commit signatures last returned by readWorkPullRequestChanges. */
+  delivered?: Map<string, string>;
+  /** Keys changed since the last delivery. */
+  dirty?: Set<string>;
+  /** Completed synchronous cache reads; hydration publishes only what they did not fill. */
+  syncEpoch?: number;
 }
 
 const states = new Map<string, DiscoveryState>();
 
 function discoveryState(directory: string): DiscoveryState {
-  const state = states.get(directory) ?? { commits: new Map<string, WorkPullRequestUpdate>() };
+  const state = states.get(directory) ?? {
+    commits: new Map<string, WorkPullRequestUpdate>(),
+    dirty: new Set(),
+  };
   states.set(directory, state);
   return state;
+}
+
+function commitSignature(commit: WorkPullRequestUpdate): string {
+  return JSON.stringify([commit.cwd, commit.recordedAt, commit.prLookup, commit.pullRequests]);
+}
+
+function snapshotDelivered(state: DiscoveryState): Map<string, string> {
+  const delivered = new Map<string, string>();
+  for (const [key, commit] of state.commits) delivered.set(key, commitSignature(commit));
+  return delivered;
 }
 
 function lookupResult(commit: WorkPullRequestUpdate): string {
@@ -270,6 +289,7 @@ function mergeCommitRow(state: DiscoveryState, row: WorkRecord): WorkPullRequest
     lookupResult(existing) !== lookupResult(commit) ||
     JSON.stringify(existing.pullRequests) !== JSON.stringify(commit.pullRequests);
   state.commits.set(key, commit);
+  if (changed) state.dirty?.add(key);
   return changed ? commit : undefined;
 }
 
@@ -279,15 +299,19 @@ function readCommits(agentDir: string, state: DiscoveryState): WorkPullRequestUp
     type: "commit",
     modifiedSince: state.readThrough === undefined ? undefined : state.readThrough - MTIME_SLACK_MS,
   });
-  const changed: WorkPullRequestUpdate[] = [];
+  const changed = new Map<string, WorkPullRequestUpdate>();
   for (const row of records) {
     const merged = mergeCommitRow(state, row);
-    if (merged) changed.push(merged);
+    if (merged) changed.set(commitKey(merged), merged);
   }
   // Never advance this checkpoint after a failed or incomplete source read.
   state.readThrough = started;
-  if (!state.hydrating) state.hydrated = true;
-  return changed;
+  state.syncEpoch = (state.syncEpoch ?? 0) + 1;
+  if (!state.hydrating) {
+    state.hydrated = true;
+    state.delivered ??= snapshotDelivered(state);
+  }
+  return [...changed.values()];
 }
 
 async function scan(
@@ -306,6 +330,8 @@ async function scan(
   const fingerprint = await workJournalFingerprint(agentDir, check);
   check();
   if (state.journalFingerprint !== fingerprint) await importWorkRecordsAsync(agentDir, check);
+  check();
+  if (state.hydrating) await waitForHydration(state, signal);
   check();
   readCommits(agentDir, state);
   state.journalFingerprint = fingerprint;
@@ -492,8 +518,13 @@ export function hydrateWorkPullRequestUpdates(
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   if (state.hydrated) return Promise.resolve();
-  if (state.hydrating) return state.hydrating;
+  if (state.hydrating) {
+    const shared = state.hydrating;
+    return signal ? waitForHydration(state, signal).then(() => shared) : shared;
+  }
   const started = Date.now();
+  const epoch = state.syncEpoch ?? 0;
+  const hydration: DiscoveryState = { commits: new Map() };
   const check = () => signal?.throwIfAborted();
   const hydrating = readRecordsTypeAsync(
     directory,
@@ -501,13 +532,20 @@ export function hydrateWorkPullRequestUpdates(
     check,
     () => new Promise<void>((resolve) => setImmediate(resolve)),
     ({ record }) => {
-      mergeCommitRow(state, record);
+      mergeCommitRow(hydration, record);
     },
   )
     .then(() => {
+      // Merge into a private map; keep synchronous reads that ran while this load yielded.
+      for (const [key, commit] of hydration.commits) {
+        if ((state.syncEpoch ?? 0) === epoch || !state.commits.has(key))
+          state.commits.set(key, commit);
+      }
       // A synchronous reader may have advanced the checkpoint while this load yielded.
       state.readThrough = Math.max(started, state.readThrough ?? 0);
       state.hydrated = true;
+      state.delivered ??= snapshotDelivered(state);
+      state.dirty?.clear();
     })
     .finally(() => {
       state.hydrating = undefined;
@@ -521,7 +559,19 @@ export function readWorkPullRequestChanges(agentDir: string): WorkPullRequestUpd
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   if (!state.hydrated || state.hydrating) return [];
-  return readCommits(directory, state);
+  readCommits(directory, state);
+  if (!state.delivered) state.delivered = snapshotDelivered(state);
+  const changed: WorkPullRequestUpdate[] = [];
+  for (const key of [...(state.dirty ?? [])]) {
+    state.dirty?.delete(key);
+    const commit = state.commits.get(key);
+    if (!commit) continue;
+    const signature = commitSignature(commit);
+    if (state.delivered.get(key) === signature) continue;
+    state.delivered.set(key, signature);
+    changed.push(commit);
+  }
+  return changed;
 }
 
 /** The in-memory result of the completed historical read; this function performs no I/O. */

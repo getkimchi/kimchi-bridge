@@ -249,6 +249,24 @@ it("paged type reads match SQLite and the memory backend without retaining callb
 it("a paged type read pins its watermark and advances over malformed bodies", async () => {
   const dir = agentDir();
   seed(dir, 40); // More than one 32-row page across all types.
+  const valid = body(998, "commit");
+  const store = openStore(dir);
+  try {
+    store.tx(() => {
+      store.db
+        .query(
+          "INSERT INTO work_records (record_hash, type, work_id, session_id, body, source_path, source_generation, imported_at) VALUES ('damaged', 'commit', 'w', 's', '{', '', 1, 999999)",
+        )
+        .run();
+      store.db
+        .query(
+          "INSERT INTO work_records (record_hash, type, work_id, session_id, body, source_path, source_generation, imported_at) VALUES ('valid-in-range', 'commit', ?, ?, ?, '', 1, 999999)",
+        )
+        .run(valid.workId, valid.sessionId, JSON.stringify(valid));
+    });
+  } finally {
+    store.close();
+  }
   const before = readRecords(dir, { type: "commit" });
   let appended = false;
   const records = await readRecordsTypeAsync(
@@ -267,11 +285,6 @@ it("a paged type read pins its watermark and advances over malformed bodies", as
               "INSERT INTO work_records (record_hash, type, work_id, session_id, body, source_path, source_generation, imported_at) VALUES ('extra', 'commit', ?, ?, ?, '', 1, 999999)",
             )
             .run(extra.workId, extra.sessionId, JSON.stringify(extra));
-          store.db
-            .query(
-              "INSERT INTO work_records (record_hash, type, work_id, session_id, body, source_path, source_generation, imported_at) VALUES ('damaged', 'commit', 'w', 's', '{', '', 1, 999999)",
-            )
-            .run();
         });
       } finally {
         store.close();
@@ -279,5 +292,13 @@ it("a paged type read pins its watermark and advances over malformed bodies", as
     },
   );
   expect(records.map(({ record }) => record)).toEqual(before);
+  expect(
+    before.some(
+      (record) =>
+        record.workId === valid.workId &&
+        record.recordedAt === valid.recordedAt &&
+        record.sha === valid.sha,
+    ),
+  ).toBe(true);
   expect(records.length).toBeGreaterThan(0);
 });

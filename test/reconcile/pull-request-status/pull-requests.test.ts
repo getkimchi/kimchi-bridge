@@ -2368,6 +2368,83 @@ describe("paged durable pull-request reads", () => {
     expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
   });
 
+  it("delivers a commit appended before a legacy full read to the next change read", async () => {
+    seed({ recordedAt: "2026-10-01T12:00:00Z" });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    const newSha = "b".repeat(40);
+    seed({ sha: newSha, recordedAt: "2026-10-01T12:00:00Z" });
+    expect(readWorkPullRequestUpdates(agentDir).some((row) => row.sha === newSha)).toBe(true);
+    const changed = readWorkPullRequestChanges(agentDir);
+    expect(changed.map((row) => row.sha)).toEqual([newSha]);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+  });
+
+  it("keeps a synchronous read made while hydration yields", async () => {
+    const sharedSha = "e".repeat(40);
+    seed({ sha: sharedSha, cwd: "/repo/old", recordedAt: "2026-10-01T12:00:00Z" });
+    const backend = ledger.backendFor(agentDir);
+    const typedPager = backend.readRecordsTypePage;
+    if (!typedPager) throw new Error("typed pager missing from the current backend");
+    const original = typedPager.bind(backend);
+    let interfered = false;
+    vi.spyOn(backend, "readRecordsTypePage").mockImplementation((...args) => {
+      const page = original(...args);
+      if (!interfered) {
+        interfered = true;
+        seed({ sha: sharedSha, cwd: "/repo/new", recordedAt: "2026-10-01T12:00:00Z" });
+        readWorkPullRequestUpdates(agentDir);
+      }
+      return page;
+    });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(workPullRequestSnapshot(agentDir).find((row) => row.sha === sharedSha)?.cwd).toBe(
+      "/repo/new",
+    );
+  });
+
+  it("delivers one update when two revisions arrive in one window", async () => {
+    const sharedSha = "c".repeat(40);
+    seed({ sha: sharedSha, cwd: "/repo/first", recordedAt: "2026-10-01T12:00:00Z" });
+    await hydrateWorkPullRequestUpdates(agentDir);
+    expect(readWorkPullRequestChanges(agentDir)).toEqual([]);
+    seed({ sha: sharedSha, cwd: "/repo/second", recordedAt: "2026-10-01T12:00:00Z" });
+    seed({ sha: sharedSha, cwd: "/repo/third", recordedAt: "2026-10-01T12:00:00Z" });
+    const changed = readWorkPullRequestChanges(agentDir);
+    expect(changed).toHaveLength(1);
+    expect(changed[0].cwd).toBe("/repo/third");
+  });
+
+  it("lets a joining caller abort while the shared preload keeps running", async () => {
+    for (let index = 0; index < 60; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const first = hydrateWorkPullRequestUpdates(agentDir);
+    const controller = new AbortController();
+    const joined = hydrateWorkPullRequestUpdates(agentDir, controller.signal);
+    controller.abort();
+    await expect(joined).rejects.toMatchObject({ name: "AbortError" });
+    await first;
+    expect(workPullRequestSnapshot(agentDir)).toHaveLength(60);
+  });
+
+  it("waits for a preload that starts just after the pass begins", async () => {
+    for (let index = 0; index < 200; index++) seed({ sha: index.toString(16).padStart(40, "0") });
+    const controller = new AbortController();
+    let preloading = true;
+    const backend = ledger.backendFor(agentDir);
+    const readRecords = backend.readRecords.bind(backend);
+    let readWhilePreloading = false;
+    vi.spyOn(backend, "readRecords").mockImplementation((...args) => {
+      if (preloading) readWhilePreloading = true;
+      return readRecords(...args);
+    });
+    const pass = reconcileWorkPullRequests(agentDir, controller.signal, () => {});
+    const hydration = hydrateWorkPullRequestUpdates(agentDir).finally(() => {
+      preloading = false;
+    });
+    await Promise.all([pass, hydration]);
+    expect(readWhilePreloading).toBe(false);
+  });
+
   it("delivers only the changed commit after a durable lookup append", async () => {
     seed({ recordedAt: "2026-10-01T12:00:00Z" });
     await hydrateWorkPullRequestUpdates(agentDir);
