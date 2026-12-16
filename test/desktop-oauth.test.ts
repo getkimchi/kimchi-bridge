@@ -20,7 +20,6 @@ function request(model = "claude-sonnet-4-6", localKey = credentials.localKey): 
       "anthropic-version": "2023-06-01",
       "x-api-key": "client-key",
       "x-provider-name": "anthropic-desktop-usagebased",
-      "x-fallback-models": "claude-opus-4-6",
       "x-kimchi-authorization": "Bearer client-override",
     },
     body: JSON.stringify({

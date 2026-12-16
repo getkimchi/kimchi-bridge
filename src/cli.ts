@@ -411,13 +411,23 @@ export async function run(
                 }
               : undefined,
           chooseProvider:
-            ask && (() => ask("Claude subscription provider name from your Kimchi organization: ")),
+            ask &&
+            (async (providers, selectedMode) => {
+              message(
+                `Choose the Anthropic provider for Claude ${selectedMode === "plan" ? "plan" : "API-key"} requests.`,
+              );
+              providers.forEach((name, index) => message(`  ${index + 1}. ${name}`));
+              const choice = await ask("Provider number: ");
+              return providers.find((_, index) => String(index + 1) === choice);
+            }),
           verify:
             ask &&
-            (async () =>
+            (async (selectedMode) =>
               ["y", "yes"].includes(
                 (
-                  await ask("Send one short Claude plan request to verify inference? [y/N] ")
+                  await ask(
+                    `Send one short Claude ${selectedMode === "plan" ? "plan" : "API-key"} request to verify inference? [y/N] `,
+                  )
                 ).toLowerCase(),
               )),
         },
