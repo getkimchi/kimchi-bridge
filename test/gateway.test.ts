@@ -508,6 +508,62 @@ test("a Kimchi SSO sign-in lists and serves the subscription models beside the C
   ]);
 });
 
+test("an SSO sign-in that cannot be resolved keeps the subscription models out of the pickers", async () => {
+  fakeOmpCli(true);
+  chatGPTLogin();
+  // Org-bound, but expired with a dead refresh endpoint: no fresh bearer can be resolved.
+  const path = join(root, "home", ".config", "kimchi", "harness", "auth.json");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      "kimchi-dev": {
+        type: "oauth",
+        region: "us",
+        tokenUrl: "http://127.0.0.1:9/oauth/token",
+        clientId: "c",
+        audience: "https://app.kimchi.dev",
+        useIdToken: false,
+        access: "stale-sso-token",
+        refresh: "sso-refresh",
+        expires: Date.now() - 60_000,
+        orgId: org,
+        orgName: "Org",
+      },
+    }),
+  );
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const messages: string[] = [];
+  await enable(
+    { apiUrl: "https://app.kimchi.dev/api", token: "stale-sso-token" },
+    (message) => messages.push(message),
+    null,
+  );
+  // The listing stays consistent with what the proxy can serve: ordinary models and auto only.
+  expect(
+    JSON.parse(readFileSync(codexCatalogPath(), "utf8")).routes["gpt-6.2-sol"],
+  ).toBeUndefined();
+  expect(ompRows().map((row) => row.id)).toEqual(["minimax-m3", "kimi-k2.6", "auto"]);
+  expect(messages.some((message) => message.includes("could not be used for subscription"))).toBe(
+    true,
+  );
+  // A subscription call anyway is refused with guidance, never a stale token.
+  const refused = await proxyRequest(
+    new Request("http://127.0.0.1:8766/openai/v1/responses", {
+      method: "POST",
+      headers: { authorization: "Bearer header.payload.signature" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    }),
+    "http://127.0.0.1:1",
+  );
+  expect(refused.status).toBe(401);
+  expect(await refused.text()).toContain("kimchi bridge setup");
+});
+
 test("an existing Codex override warns and leaves OMP config untouched while other clients are enabled", async () => {
   fakeOmpCli(true);
   oauthCredential();

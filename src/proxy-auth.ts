@@ -33,10 +33,12 @@ export interface ProxyAuthInput {
   routeFor(model: unknown): CodexRoute;
   credential?: OAuthCredential;
   signIn?: SignIn;
-  /** A Kimchi SSO sign-in resolved to a fresh bearer, carried in X-Kimchi-Authorization beside
-   * the harness's ChatGPT login on subscription calls (ai-enabler #655). The raw saved token
-   * never rides that route; an unresolved SSO sign-in leaves subscription calls refused. */
-  sso?: { bearer: string; organizationId: string };
+  /** Resolves a Kimchi SSO sign-in to a fresh bearer, carried in X-Kimchi-Authorization beside
+   * the harness's ChatGPT login on subscription calls (ai-enabler #655). Consulted only when
+   * nothing else can serve the subscription route — a key or credential present, the resolver
+   * is never called — so ordinary traffic never pays its resolution cost, and the two can
+   * never mix on one request. An unresolved sign-in leaves the call refused with guidance. */
+  sso?: () => Promise<{ bearer: string; organizationId: string } | undefined>;
 }
 
 /**
@@ -48,9 +50,9 @@ export interface ProxyAuthInput {
  * Auto can use either route at any time, regardless of the route fixed at setup. The Kimchi credential beside the
  * login is an org-less API key in `X-API-Key`, a CAST AI OAuth bearer in `X-API-Key`, or an org-bound SSO token in
  * `X-Kimchi-Authorization` — the gateway takes that one there because an SSO token is not a valid `X-API-Key`
- * (ai-enabler #655).
+ * (ai-enabler #655). The SSO bearer is resolved lazily, only for a call that would otherwise take the route.
  */
-export function planProxyAuth(input: ProxyAuthInput): ProxyAuthPlan {
+export async function planProxyAuth(input: ProxyAuthInput): Promise<ProxyAuthPlan> {
   const { credential, signIn } = input;
   if (!credential && !signIn?.token && !input.sso) return { kind: "unauthenticated" };
   const responses = isResponsesPath(input.pathname);
@@ -58,7 +60,11 @@ export function planProxyAuth(input: ProxyAuthInput): ProxyAuthPlan {
   const subscriptionRoute = responses && input.routeFor(input.model) === CODEX_SUBSCRIPTION_ROUTE;
   const chatGPT = responses ? chatGPTAuthorization(input.request) : undefined;
   const key = credential ? undefined : subscriptionKey(signIn);
-  const usable = key || input.sso || (credential?.orgId ? bearerToken(credential) : "");
+  const sso =
+    credential || key || !(responses && (auto || subscriptionRoute) && chatGPT)
+      ? undefined
+      : await input.sso?.();
+  const usable = key || sso || (credential?.orgId ? bearerToken(credential) : "");
   const subscription = responses && (auto || subscriptionRoute) && Boolean(chatGPT && usable);
   if (subscriptionRoute && !auto && !subscription)
     return { kind: "missing-subscription-credentials" };
@@ -74,11 +80,11 @@ export function planProxyAuth(input: ProxyAuthInput): ProxyAuthPlan {
     headers: async () => {
       const authorization = chatGPT;
       if (!credential) {
-        if (input.sso)
+        if (sso)
           return {
             Authorization: authorization,
-            "X-Kimchi-Authorization": `Bearer ${input.sso.bearer}`,
-            "X-Kimchi-Organization-Id": input.sso.organizationId,
+            "X-Kimchi-Authorization": `Bearer ${sso.bearer}`,
+            "X-Kimchi-Organization-Id": sso.organizationId,
           };
         return { Authorization: authorization, "X-API-Key": key! };
       }

@@ -1588,17 +1588,22 @@ export async function proxyRequest(
   // An org-bound SSO sign-in serves subscription calls through a fresh bearer, resolved like
   // the shared Claude route resolves its own: seeded from Kimchi's login and refreshed, then
   // carried in X-Kimchi-Authorization beside the harness's ChatGPT login (ai-enabler #655).
-  // The raw saved token never rides that route.
+  // Resolved lazily — only a subscription call no other credential can serve consults it — and
+  // its failure is logged, so a stale SSO login stays diagnosable from gateway.log.
   const sso =
     requestAuth || credential || !signIn?.organizationId
       ? undefined
-      : await sharedKimchiAuth()
-          .then((auth) =>
-            auth.auth.kind === "sso"
-              ? { bearer: auth.auth.bearer, organizationId: auth.auth.organizationId }
-              : undefined,
-          )
-          .catch(() => undefined);
+      : () =>
+          sharedKimchiAuth()
+            .then((auth) =>
+              auth.auth.kind === "sso"
+                ? { bearer: auth.auth.bearer, organizationId: auth.auth.organizationId }
+                : undefined,
+            )
+            .catch((error) => {
+              log(`Kimchi SSO credential could not be resolved: ${(error as Error).message}`);
+              return undefined;
+            });
   const inspectAlias = desktopCatalog && url.pathname === ANTHROPIC_COUNT_TOKENS_PATH;
   let { body, json } = await inspectRequest(
     request,
@@ -1633,7 +1638,7 @@ export async function proxyRequest(
   }
   const auth = requestAuth
     ? { kind: "authenticated" as const, headers: async () => requestAuth }
-    : planProxyAuth({
+    : await planProxyAuth({
         request,
         pathname: url.pathname,
         model: requestModel(json),
@@ -2861,9 +2866,19 @@ export async function enable(
       );
     modelHeaders = keyHeaders(saved);
     llmBase = base;
-    // An org-bound SSO sign-in serves the subscription route too: the proxy carries its token in
-    // X-Kimchi-Authorization beside the harness's ChatGPT login (ai-enabler #655).
+    // An org-bound SSO sign-in serves the subscription route through the fresh bearer the proxy
+    // resolves per call, so the pickers advertise those models only when that resolution can
+    // succeed here — a login that cannot be refreshed would otherwise list models every request
+    // refuses. An org-less API key serves the route directly in X-API-Key.
     subscriptionBase = Boolean(saved.token);
+    if (saved.organizationId) {
+      const auth = await sharedKimchiAuth().catch(() => undefined);
+      subscriptionBase = auth?.auth.kind === "sso";
+      if (!subscriptionBase)
+        onMessage?.(
+          "The Kimchi SSO sign-in could not be used for subscription models; sign in to Kimchi again and rerun setup.",
+        );
+    }
   }
   const subscriptionAvailable = (harness: ChatGPTHarness): boolean =>
     subscriptionBase && chatGPTLogins[harness]();
