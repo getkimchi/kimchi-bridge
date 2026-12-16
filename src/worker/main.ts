@@ -8,9 +8,11 @@
  * bridge build and the agent directory it expects. The worker refuses (error,
  * non-zero exit) on any mismatch — no mixed versions ever touch one ledger —
  * and refuses an agent directory other than the one it inherited through
- * KIMCHI_CODING_AGENT_DIR. It exits on stdin EOF (parent death), within 2 s,
- * and after 10 idle minutes. Nothing here may import src/platform.ts or
- * bun:ffi: the worker must run on Windows too.
+ * KIMCHI_CODING_AGENT_DIR. It exits on stdin EOF (parent death), within 2 s
+ * even when the main thread is blocked in a synchronous ledger call (the
+ * stdin reader thread then ends the process), and after 10 idle minutes.
+ * Nothing here may import src/platform.ts or bun:ffi: the worker must run on
+ * Windows too.
  */
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -55,8 +57,11 @@ function workerIdleExitMs(env: NodeJS.ProcessEnv = process.env): number {
   }
   return IDLE_EXIT_MS;
 }
-/** Parent death must end the worker well within 2 s of stdin EOF. */
-const PARENT_GONE_EXIT_MS = 1900;
+/** Parent death must end the worker well within 2 s of stdin EOF. This is how long the pass in
+ *  flight gets to unwind before the main thread exits anyway; it stays under the reader
+ *  thread's own bound (host-client.ts, PARENT_GONE_FORCE_EXIT_MS), which ends the process when
+ *  the main thread is inside a synchronous call and cannot run this timer at all. */
+const PARENT_GONE_EXIT_MS = 1500;
 
 /** A pass message with the moment the worker received it; the budget runs from receipt. */
 interface QueuedPass {
@@ -134,6 +139,8 @@ export function helloRefusal(
 }
 
 function main(): void {
+  // Kimchi's runtime switch must not reach the git, gh and glab this starts.
+  delete process.env.BUN_BE_BUN;
   const build = resolveWorkerBuild();
   const agentDir = inheritedAgentDir();
   const events: TransportEvent[] = [];
@@ -337,22 +344,29 @@ function main(): void {
     transport.deadlineAt = deadlineAt;
     const deadline = setTimeout(() => abortActive("deadline"), deadlineAt - Date.now());
     const base = host as StdioHostClient;
-    // A pass may name an alias of its pinned agent directory, never a different tree.
-    // Without the field, the hello's pinned directory remains authoritative.
-    const passAgentDir = message.agentDir === undefined ? agentDir : pinAgentDir(message.agentDir);
-    const directoryMismatch =
-      message.agentDir !== undefined && pinAgentDir(message.agentDir) !== pinAgentDir(agentDir);
-    // The once-a-day integrity gate: a failed quick_check stops every write of this pass and
-    // leaves the ledger untouched, reported as ledger_integrity_failed on every channel.
-    const integrity = directoryMismatch
-      ? { ok: false as const, error: "agent_directory_mismatch: pass names a different agent tree" }
-      : integrityCheckGate(passAgentDir);
     let run: PassRun | undefined;
     let passError: unknown;
-    if (!integrity.ok) {
-      passError = new Error(`ledger_integrity_failed: ${integrity.error}`);
-    } else {
-      try {
+    // Everything from the first look at the agent directory on sits inside the try: a pass
+    // that names a directory which does not exist (or whose directory was removed after the
+    // handshake) fails here, and it is answered with a done like any other failed pass.
+    try {
+      // A pass may name an alias of its pinned agent directory, never a different tree.
+      // Without the field, the hello's pinned directory remains authoritative.
+      const passAgentDir =
+        message.agentDir === undefined ? agentDir : pinAgentDir(message.agentDir);
+      const directoryMismatch =
+        message.agentDir !== undefined && pinAgentDir(message.agentDir) !== pinAgentDir(agentDir);
+      // The once-a-day integrity gate: a failed quick_check stops every write of this pass and
+      // leaves the ledger untouched, reported as ledger_integrity_failed on every channel.
+      const integrity = directoryMismatch
+        ? {
+            ok: false as const,
+            error: "agent_directory_mismatch: pass names a different agent tree",
+          }
+        : integrityCheckGate(passAgentDir);
+      if (!integrity.ok) {
+        passError = new Error(`ledger_integrity_failed: ${integrity.error}`);
+      } else {
         run = await runReconciliationPass(
           {
             ...(message.channels.files ? { files: true } : {}),
@@ -384,9 +398,9 @@ function main(): void {
         // returned one is what the next pass threads in, exactly as Kimchi's
         // supervisor kept ContinuationProgress on itself between scans.
         continuation = run.progress;
-      } catch (error) {
-        passError = error;
       }
+    } catch (error) {
+      passError = error;
     }
     transport.deadlineAt = 0;
     clearTimeout(deadline);

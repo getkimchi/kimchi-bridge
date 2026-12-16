@@ -668,11 +668,15 @@ async function update(
     }
     await writeFileDurably(reportingStatePath(agentDir), body, check);
 
-    const parent = await open(directory, "r");
-    try {
-      await parent.sync();
-    } finally {
-      await parent.close();
+    // Windows cannot sync a directory handle (the call fails with EPERM), so the directory sync
+    // is skipped there, as the ledger's fsyncDirectoryDurable does: each file's own sync holds.
+    if (process.platform !== "win32") {
+      const parent = await open(directory, "r");
+      try {
+        await parent.sync();
+      } finally {
+        await parent.close();
+      }
     }
     hostPorts().metric({
       kind: "queueDepth",

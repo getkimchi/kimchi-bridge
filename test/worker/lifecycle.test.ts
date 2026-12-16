@@ -1409,3 +1409,114 @@ test("a pass must name the inherited agent directory across a link move", async 
     await worker.exited();
   }
 }, 20000);
+
+/** The done message for pass `id`, answering host requests on the way; undefined when none
+ *  arrived inside `withinMs`, so a missing reply fails an assertion instead of hanging. */
+async function doneWithin(
+  worker: WorkerHandle,
+  id: number,
+  withinMs: number,
+): Promise<DoneMessage | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), withinMs);
+  });
+  try {
+    return await Promise.race([answerRequestsUntilDone(worker, id), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("a pass naming a directory that does not exist is answered with a failed done, and the next pass runs", async () => {
+  const dir = agentDir();
+  const worker = spawnWorker(dir);
+  await handshake(worker, dir);
+  worker.send({
+    type: "pass",
+    id: 51,
+    channels: { files: true, reporting: true },
+    reportingCwd: "/project",
+    deadlineMs: 30000,
+    epoch: 0,
+    agentDir: join(dir, "no-such-directory"),
+  });
+  const failed = await doneWithin(worker, 51, 5000);
+  expect(failed?.result.outcome).toBe("failed");
+  expect(failed?.result.channels.files?.outcome).toBe("failed");
+  expect(failed?.result.channels.reporting?.outcome).toBe("failed");
+  expect(existsSync(join(dir, "no-such-directory"))).toBe(false);
+  // The worker is still there for the pass that names its own directory.
+  worker.send({ type: "pass", id: 52, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
+  const next = await doneWithin(worker, 52, 10000);
+  expect(next?.result.outcome).toBe("ok");
+  worker.end();
+  expect(await worker.exited()).toBe(0);
+}, 30000);
+
+test("a pass after the agent directory was removed is answered with a failed done, and the next pass runs", async () => {
+  const dir = agentDir();
+  const worker = spawnWorker(dir);
+  await handshake(worker, dir);
+  rmSync(dir, { recursive: true, force: true });
+  worker.send({ type: "pass", id: 53, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
+  const failed = await doneWithin(worker, 53, 5000);
+  expect(failed?.result.outcome).toBe("failed");
+  expect(failed?.result.channels.files?.outcome).toBe("failed");
+  // The directory is back (the user restored it): the same worker serves the next pass.
+  mkdirSync(dir, { recursive: true });
+  worker.send({ type: "pass", id: 54, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
+  const next = await doneWithin(worker, 54, 10000);
+  expect(next?.result.outcome).toBe("ok");
+  worker.end();
+  expect(await worker.exited()).toBe(0);
+}, 30000);
+
+test("stdin EOF while the pass is blocked on a busy ledger writer still ends the worker within 2 s", async () => {
+  const dir = agentDir();
+  seedRecord(dir);
+  // Another process holds the writer for longer than SQLite's whole busy timeout. The session
+  // (this test) parks a record in the spool under it, so the pass's first write — the spool
+  // import — waits on the writer inside one synchronous SQLite call.
+  expect(readRecords(dir)).toHaveLength(1);
+  const holder = spawn(process.execPath, [LEDGER_DRIVER, "hold-writer", dir, "9000"], {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const worker = spawnWorker(dir);
+  try {
+    const lines = createInterface({ input: holder.stdout! });
+    const first = await lines[Symbol.asyncIterator]().next();
+    expect(!first.done && (JSON.parse(first.value) as { held?: boolean }).held === true).toBe(true);
+    capture(
+      dir,
+      {
+        version: 1,
+        type: "request",
+        workId: "22222222-2222-4222-8222-222222222222",
+        sessionId: "session",
+        requestId: "44444444-4444-4444-8444-444444444444",
+        scope: null,
+        recordedAt: "2026-10-01T00:00:00.000Z",
+      } as never,
+      "summary-native",
+    );
+    expect(existsSync(spoolFilePath(dir, "session"))).toBe(true);
+    closeBackends();
+    await handshake(worker, dir);
+    worker.send({ type: "pass", id: 61, channels: { files: true }, deadlineMs: 60000, epoch: 0 });
+    for (;;) {
+      const message = await worker.next();
+      if (message.type === "progress" && message.note === "pass-started") break;
+    }
+    // Long enough for the pass to be inside the busy wait, far short of the wait's end.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    const started = Date.now();
+    worker.end();
+    await worker.exited();
+    expect(Date.now() - started).toBeLessThan(2000);
+  } finally {
+    holder.kill();
+    worker.kill();
+  }
+}, 30000);
