@@ -50,6 +50,18 @@ export function marketName(root: string, client: Client): string {
   return `kimchi-bridge-${wiring.digest("hex").slice(0, 12)}`;
 }
 
+/**
+ * omp has no marketplace: its receipt names the extension's wiring tag, which changes when the
+ * payload does, so an update re-installs the extension — the same contract marketName gives the
+ * marketplace clients.
+ */
+export function ompExtensionTag(root: string): string {
+  const wiring = createHash("sha256");
+  for (const path of files(join(root, "plugins", plugin, "omp")))
+    wiring.update(relative(root, path)).update("\0").update(readFileSync(path));
+  return `kimchi-work-${wiring.digest("hex").slice(0, 12)}`;
+}
+
 /** The client's marketplace manifest, naming the wiring-hashed marketplace. */
 export function marketplaceManifest(root: string, client: Client): string {
   const name = marketName(root, client);

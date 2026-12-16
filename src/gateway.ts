@@ -12,7 +12,6 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -32,6 +31,7 @@ import {
   within,
   writeFileAtomic,
 } from "./platform.ts";
+import { OmpInstallation, ompHasChatGPTAuthorization, type OmpSnapshot } from "./omp.ts";
 import {
   bearerToken,
   credentialPath,
@@ -48,7 +48,13 @@ import {
 } from "./oauth.ts";
 import { billingTags, noteSideCall, readResponseId, recordTag } from "./request-tags.ts";
 import { inspectRequest, requestModel } from "./request-body.ts";
-import { keyHeaders, planProxyAuth } from "./proxy-auth.ts";
+import {
+  keyHeaders,
+  OMP_RESPONSES_PATH,
+  planProxyAuth,
+  PROXY_PLACEHOLDER,
+  RESPONSES_PATH,
+} from "./proxy-auth.ts";
 import {
   type DesktopGatewayAuth,
   type DesktopOAuthModel,
@@ -67,10 +73,16 @@ import {
 } from "./desktop-oauth-setup.ts";
 import {
   buildCodexCatalog,
+  CHATGPT_FEED_PROVIDER,
+  chatgptFeedModelUsable,
+  CODEX_ORDINARY_ROUTE,
+  CODEX_SUBSCRIPTION_ROUTE,
   codexCatalogPath,
   codexConfigPath,
   CodexInstallation,
   hasUsableChatGPTLogin,
+  UNSUPPORTED_SUBSCRIPTION_MODEL,
+  type CodexRoute,
 } from "./codex.ts";
 
 const DEFAULT_PORT = 8766;
@@ -78,7 +90,6 @@ const PORT_SCAN_SPAN = 10;
 const HEALTH_PATH = "/healthz";
 const HEALTH_MARKER = "kimchi-bridge-gateway";
 /** Placeholder bearer for proxy mode; the proxy replaces it per request. */
-const PROXY_PLACEHOLDER = "kimchi-gateway";
 const CLAUDE_LOCAL_KEY_PREFIX = "kimchi-claude-local-";
 /** Bounds the file the daemon reads on every request; the picker snapshot used to exceed the old 16 KiB limit. */
 const MAX_GATEWAY_STATE_BYTES = 1 << 20;
@@ -108,6 +119,9 @@ export interface GatewayState {
   region?: string;
   organizationId?: string;
   desktopSubscription?: DesktopSubscription;
+  /** The feed's subscription-routable slugs at the last enable: the proxy classifies routes from
+   * this, harness-independently, because each harness's own catalogue is gated by its own login. */
+  subscriptionModels?: string[];
   claudeRouting?: ClaudeRouting;
   /** Targeted Desktop setup preserves CLI settings on daemon startup. "none" also skips CLI rollback. */
   cliSetup?: "none" | "preserve";
@@ -118,6 +132,7 @@ export interface GatewayState {
     picker?: string | null;
     codexTopLevel?: Array<[string, string]>;
     claudeDesktop?: Desktop3pPrevious;
+    omp?: OmpSnapshot;
   };
   /** The env values the bridge last wrote into the CLI configs, so later writes replace only its own. */
   wrote?: {
@@ -1348,7 +1363,8 @@ function forwardHeaders(incoming: Headers, auth: Record<string, string>): Header
 // The model requests the gateway bills; each carries its own billing tag.
 const BILLED_PATHS = [
   "/anthropic/v1/messages",
-  "/openai/v1/responses",
+  RESPONSES_PATH,
+  OMP_RESPONSES_PATH,
   "/openai/v1/chat/completions",
 ];
 
@@ -1477,6 +1493,26 @@ function anthropicModelsResponse(
   });
 }
 
+/**
+ * Whether a model rides the ChatGPT subscription route is a fact about the feed, not about the
+ * harness presenting it: this proxy serves every harness, and each harness's own catalogue is
+ * gated by its own login — the Codex catalogue drops chatgpt rows when the Codex CLI has no
+ * login, and an OMP request for one of them must still carry its login. The last enable persists
+ * the feed's subscription-routable slugs; an older state without them keeps the Codex
+ * catalogue's answer.
+ */
+function proxyRouteFor(model: unknown): CodexRoute {
+  if (typeof model !== "string" || !model) return CODEX_ORDINARY_ROUTE;
+  try {
+    const persisted = loadGatewayState().subscriptionModels;
+    if (persisted)
+      return persisted.includes(model) ? CODEX_SUBSCRIPTION_ROUTE : CODEX_ORDINARY_ROUTE;
+  } catch {
+    /* an unreadable state falls back to the catalogue below */
+  }
+  return new CodexInstallation().routeFor(model);
+}
+
 export async function proxyRequest(
   request: Request,
   llmBase: string,
@@ -1496,7 +1532,7 @@ export async function proxyRequest(
         request,
         pathname: url.pathname,
         model: requestModel(json),
-        routeFor: (model) => new CodexInstallation().routeFor(model),
+        routeFor: proxyRouteFor,
         credential,
         signIn,
       });
@@ -1510,7 +1546,8 @@ export async function proxyRequest(
       "this model requires Codex ChatGPT login and CAST AI SSO or a saved Kimchi API key; run kimchi bridge setup\n",
       { status: 401, headers: { "content-type": "text/plain" } },
     );
-  const upstream = `${baseUrl(llmBase)}${url.pathname}${url.search}`;
+  const upstreamPath = url.pathname === OMP_RESPONSES_PATH ? RESPONSES_PATH : url.pathname;
+  const upstream = `${baseUrl(llmBase)}${upstreamPath}${url.search}`;
   let requestId: string | undefined;
   const forward = async (): Promise<Response> => {
     const headers = forwardHeaders(request.headers, await auth.headers());
@@ -1919,6 +1956,18 @@ export async function runDaemon(store = desktopTokenStore): Promise<void> {
       log(`Claude Code model env refresh failed: ${(error as Error).message}`);
     }
   }
+  if (port !== preferred && state.previous?.omp) {
+    try {
+      const updated = new OmpInstallation().repoint(
+        state.previous.omp,
+        `http://127.0.0.1:${port}/openai/v1`,
+      );
+      const current = loadGatewayState();
+      saveGatewayState({ ...current, previous: { ...current.previous, omp: updated } });
+    } catch (error) {
+      log(`OMP endpoint rewrite failed: ${(error as Error).message}`);
+    }
+  }
   log(
     `gateway proxy listening on 127.0.0.1:${port} -> ${state.claudeRouting?.upstream ?? target?.llmBase}`,
   );
@@ -1949,6 +1998,41 @@ export interface EnableResult {
   daemon: "running" | "started" | "off";
   service: "launchd" | "systemd" | null;
 }
+
+async function configureOmpGateway(
+  options: {
+    baseUrl: string;
+    models?: readonly GatewayModel[];
+    previous?: OmpSnapshot;
+    chatGPTAvailable?: boolean;
+  },
+  onMessage?: (message: string) => void,
+): Promise<OmpSnapshot | undefined> {
+  const notify = onMessage ?? log;
+  if (!options.models?.length) {
+    notify("OMP not configured: the gateway catalog has no models.");
+    return undefined;
+  }
+  try {
+    return await new OmpInstallation(process.env).apply({
+      baseUrl: options.baseUrl,
+      models: options.models,
+      previous: options.previous,
+      chatGPTAvailable: options.chatGPTAvailable,
+      notify,
+    });
+  } catch (error) {
+    notify(`OMP not configured: ${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+/**
+ * A harness the gateway wires onto its Responses surface, keyed by how it presents its own
+ * ChatGPT login. A chatgpt-routed row only authenticates through the harness's own login,
+ * so the subscription gate is computed per harness.
+ */
+type ChatGPTHarness = "codex" | "omp";
 
 type DesktopSetup = Omit<
   Parameters<typeof prepareDesktopSubscription>[0],
@@ -2462,13 +2546,25 @@ export async function enable(
 
   let modelHeaders: Record<string, string>;
   let llmBase: string;
-  let subscriptionAvailable = false;
+  // Each harness the gateway wires onto its Responses surface presents its own ChatGPT
+  // login — Codex CLI reads its auth.json, OMP holds its own OAuth store — and a
+  // chatgpt-routed row authenticates only through the harness's own login. A harness added
+  // later brings its own probe to this table and reads its gate the same way.
+  let ompChatGPT: boolean | undefined;
+  try {
+    ompChatGPT = await ompHasChatGPTAuthorization();
+  } catch {
+    ompChatGPT = undefined;
+  }
+  const chatGPTLogins: Record<ChatGPTHarness, () => boolean> = {
+    codex: () => hasUsableChatGPTLogin(),
+    omp: () => ompChatGPT === true,
+  };
+  let subscriptionBase = false;
   if (credential) {
     modelHeaders = gatewayHeaders(credential);
     llmBase = endpointsForCredential(credential).llmBaseUrl;
-    subscriptionAvailable = Boolean(
-      credential.orgId && bearerToken(credential) && hasUsableChatGPTLogin(),
-    );
+    subscriptionBase = Boolean(credential.orgId && bearerToken(credential));
   } else {
     if (!signIn.token) throw new Error("run kimchi-bridge login before enabling the gateway");
     // The proxy reads Kimchi's saved sign-in; a key only in KIMCHI_API_KEY never reaches the daemon.
@@ -2484,12 +2580,14 @@ export async function enable(
       );
     modelHeaders = keyHeaders(saved);
     llmBase = base;
-    subscriptionAvailable = !saved.organizationId && hasUsableChatGPTLogin();
+    subscriptionBase = !saved.organizationId;
   }
+  const subscriptionAvailable = (harness: ChatGPTHarness): boolean =>
+    subscriptionBase && chatGPTLogins[harness]();
 
   // Fetch the model list first: a failure leaves nothing written.
   const models = await fetchModels(llmBase, modelHeaders);
-  const codexCatalog = buildCodexCatalog(models, subscriptionAvailable);
+  const codexCatalog = buildCodexCatalog(models, subscriptionAvailable("codex"));
   if (!codexCatalog.models.length)
     throw new Error("the gateway model list has no models usable with the saved sign-in");
   const claude = writeClaudeConfig(
@@ -2508,8 +2606,22 @@ export async function enable(
       models.filter((model) => codexCatalog.routes[model.slug] !== undefined),
     ).slug,
     models,
-    subscriptionAvailable,
+    subscriptionAvailable: subscriptionAvailable("codex"),
   });
+  // OMP's picker mirrors the gateway feed: chatgpt-provider rows need OMP's own subscription
+  // login, exactly as the Codex catalogue decides for Codex CLI's.
+  const ompFeed = models.filter((model) =>
+    chatgptFeedModelUsable(model, subscriptionAvailable("omp")),
+  );
+  const ompSnapshot = await configureOmpGateway(
+    {
+      baseUrl: `http://127.0.0.1:${port}/openai/v1`,
+      models: ompFeed,
+      previous: previousState.enabled ? previousState.previous?.omp : undefined,
+      chatGPTAvailable: ompChatGPT,
+    },
+    onMessage,
+  );
   // Desktop setup is best-effort while wiring the CLIs. An authorization failure leaves the existing profile.
   let desktop: DesktopChange | undefined;
   try {
@@ -2530,6 +2642,14 @@ export async function enable(
     port,
     cliSetup: undefined,
     desktopSubscription: desktop?.subscription ?? previousState.desktopSubscription,
+    // The feed's subscription-routable slugs: the proxy's route classification, independent of
+    // any harness's login state.
+    subscriptionModels: models
+      .filter(
+        (model) =>
+          model.provider === CHATGPT_FEED_PROVIDER && model.slug !== UNSUPPORTED_SUBSCRIPTION_MODEL,
+      )
+      .map((model) => model.slug),
     // What this enable left in the settings, so a later one replaces only its own choice.
     wrote: {
       ...previousState.wrote,
@@ -2559,12 +2679,15 @@ export async function enable(
             ...(desktop ? { claudeDesktop: desktop.original } : {}),
           },
   };
+  if (ompSnapshot) state.previous = { ...state.previous, omp: ompSnapshot };
   await saveDesktopSetup(state, previousState, desktop, desktopSetup?.store, onMessage);
   const running = await startEnabledGateway(state);
   onMessage?.(`Gateway enabled through the local proxy (127.0.0.1:${port}).`);
   onMessage?.(
     "Claude Code and Codex now send their model requests through Kimchi; the /model picker lists them all.",
   );
+  if (ompSnapshot)
+    onMessage?.("OMP lists the organization's gateway models under openai-codex, `auto` included.");
   if (desktop?.subscription) reportDesktopSetup(desktop.subscription, onMessage);
   else if (desktop)
     onMessage?.(
@@ -2584,6 +2707,17 @@ export async function disable(
     restoreClaudeConfig(state.previous?.claude);
     restoreClaudePicker(state.previous?.picker);
     new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
+    if (state.previous?.omp) {
+      // One unreadable OMP config must not stop the teardown: the proxy would keep running and
+      // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
+      try {
+        new OmpInstallation().restore(state.previous.omp);
+      } catch (error) {
+        onMessage?.(
+          `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
   }
   if (state.previous?.claudeDesktop) {
     restoreClaudeDesktopConfig(state.previous.claudeDesktop);
@@ -2598,6 +2732,7 @@ export async function disable(
     previous: undefined,
     wrote: undefined,
     desktopSubscription: undefined,
+    subscriptionModels: undefined,
     claudeRouting: undefined,
   });
   for (const path of [desktopSsoPath(), sharedSsoPath()]) {

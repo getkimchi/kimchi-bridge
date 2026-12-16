@@ -11,8 +11,9 @@ action=${1:-install}
 client=${2:-both}
 requested=${3:-}
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-case "$action" in install|update|uninstall|status|install-code) ;; *) fail 'Usage: install.sh install|update|uninstall|status claude|codex|both [vVERSION]' ;; esac
-case "$client" in claude|codex|both) ;; *) fail 'Choose claude, codex or both.' ;; esac
+case "$action" in install|update|uninstall|status|install-code) ;; *) fail 'Usage: install.sh install|update|uninstall|status|install-code claude|codex|omp|all [vVERSION]' ;; esac
+# "both" stays accepted as an alias of "all": every released kimchi passes it as its default.
+case "$client" in claude|codex|omp|all|both) ;; *) fail 'Choose claude, codex, omp or all.' ;; esac
 case "$prefix:$bin_dir" in /*:/*) ;; *) fail 'Install and binary directories must be absolute.' ;; esac
 # Releases are vMAJOR.MINOR.PATCH with an optional -rc.N suffix.
 valid_version() {
@@ -24,8 +25,9 @@ valid_version() {
 }
 clients=()
 if [[ "$action" != install-code ]]; then
-  [[ "$client" == codex ]] || clients+=(claude)
-  [[ "$client" == claude ]] || clients+=(codex)
+  [[ "$client" == codex || "$client" == omp ]] || clients+=(claude)
+  [[ "$client" == claude || "$client" == omp ]] || clients+=(codex)
+  [[ "$client" == claude || "$client" == codex ]] || clients+=(omp)
 fi
 
 if [[ "$action" == status ]]; then
@@ -36,12 +38,25 @@ if [[ "$action" == status ]]; then
   [[ ! -x "$bin_dir/kimchi-bridge" ]] || "$bin_dir/kimchi-bridge" status
   exit 0
 fi
+# A selected client that is not installed is skipped with a warning instead of failing the whole
+# install, so a host with only one of them still gets the bridge — an omp-only host gets the
+# gateway wiring. An install with none of them has nothing to wire, so it stays an error.
+present=()
 if [[ "$action" != install-code ]]; then
-  for cli in "${clients[@]}"; do
-    # Uninstalling skips a client the plugins were never added to.
-    [[ "$action" == uninstall && ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
-    command -v "$cli" >/dev/null || fail "Install official $cli first."
-  done
+  if [[ "$action" == uninstall ]]; then
+    for cli in "${clients[@]}"; do
+      # Uninstalling skips a client the plugins were never added to; omp's extension is removed
+      # through the bridge binary itself, so omp on PATH is never required for it.
+      [[ "$cli" == omp ]] && continue
+      [[ ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
+      command -v "$cli" >/dev/null || fail "Install official $cli first."
+    done
+  else
+    for cli in "${clients[@]}"; do
+      if command -v "$cli" >/dev/null; then present+=("$cli"); else printf 'Skipping %s: not installed.\n' "$cli" >&2; fi
+    done
+    [[ ${#present[@]} -gt 0 ]] || fail 'Install claude, codex or omp first.'
+  fi
 fi
 mkdir -p "$prefix/installed" "$bin_dir"
 if [[ "$action" != uninstall && ( -e "$bin_dir/kimchi-bridge" || -L "$bin_dir/kimchi-bridge" ) ]]; then
@@ -97,11 +112,17 @@ if [[ "$action" == uninstall ]]; then
     if [[ "$cli" == codex && -x "$bin_dir/kimchi-bridge" ]]; then "$bin_dir/kimchi-bridge" codex-trace off || true; fi
     for state in "$receipt.cleanup" "$receipt"; do
       [[ -f "$state" ]] || continue
-      remove_market "$cli" "$(cat "$state")"
+      if [[ "$cli" == omp ]]; then
+        # omp's extension lives in omp's own config tree; the bridge removes it, and a missing
+        # binary (already uninstalled) leaves nothing to remove.
+        if [[ -x "$bin_dir/kimchi-bridge" ]]; then "$bin_dir/kimchi-bridge" omp-extension remove || true; fi
+      else
+        remove_market "$cli" "$(cat "$state")"
+      fi
       rm -- "$state"
     done
   done
-  if [[ ! -f "$prefix/installed/claude" && ! -f "$prefix/installed/codex" && -x "$bin_dir/kimchi-bridge" ]]; then "$bin_dir/kimchi-bridge" disable; fi
+  if [[ ! -f "$prefix/installed/claude" && ! -f "$prefix/installed/codex" && ! -f "$prefix/installed/omp" && -x "$bin_dir/kimchi-bridge" ]]; then "$bin_dir/kimchi-bridge" disable; fi
   printf '%s\n' 'Selected plugins removed. Reporting credentials, ledger and release files are retained.'
   exit 0
 fi
@@ -177,6 +198,31 @@ if [[ "$action" == install-code ]]; then
 fi
 registered=
 for cli in "${clients[@]}"; do
+  # A selected client that is not installed stays skipped; it was warned about above.
+  [[ " ${present[*]} " == *" $cli "* ]] || continue
+  if [[ "$cli" == omp ]]; then
+    # omp has no plugin marketplace: the bridge copies the extension payload into omp's own
+    # extensions directory, which owns the agent-dir resolution. The receipt names the
+    # payload's wiring tag, so a release that changes it re-installs the extension.
+    [[ -f "$script_root/markets/omp" ]] || fail 'Package missing its market receipts: reinstall the plugins.'
+    market=$(cat "$script_root/markets/omp")
+    receipt="$prefix/installed/omp"
+    old=
+    [[ ! -f "$receipt" ]] || old=$(cat "$receipt")
+    if [[ "$old" == "$market" ]]; then
+      printf '%s\n' 'omp extension already installed'
+    else
+      if output=$("$bin_dir/kimchi-bridge" omp-extension install "$target/plugins/$plugin/omp" 2>&1); then
+        [[ -z "$output" ]] || printf '%s\n' "$output"
+      else
+        fail "kimchi-bridge omp-extension install failed: ${output:-unknown error}"
+      fi
+      printf '%s\n' "$market" > "$receipt.new"
+      mv -- "$receipt.new" "$receipt"
+      printf '%s\n' 'omp extension installed'
+    fi
+    continue
+  fi
   [[ -f "$script_root/markets/$cli" ]] || fail 'Package missing its market receipts: reinstall the plugins.'
   market=$(cat "$script_root/markets/$cli")
   valid_market "$market" || fail 'Invalid package marketplace.'
@@ -219,8 +265,8 @@ if output=$("$activate_bin" activate 2>&1); then printf '%s\n' "$output"; else f
 # Written last, and only once every added client has this package's registration, so Kimchi's
 # next update retries a client whose registration failed.
 current=1
-for cli in claude codex; do
-  [[ ! -f "$prefix/installed/$cli" ]] || [[ "$(market_of "$(cat "$prefix/installed/$cli")")" == "$(cat "$script_root/markets/$cli")" ]] || current=
+for cli in claude codex omp; do
+  [[ ! -f "$prefix/installed/$cli" ]] || [[ "$(market_of "$(cat "$prefix/installed/$cli")")" == "$(cat "$script_root/markets/$cli" 2>/dev/null)" ]] || current=
 done
 if [[ -n "$current" ]]; then
   printf '%s\n' "$version" > "$prefix/installed/code.new"

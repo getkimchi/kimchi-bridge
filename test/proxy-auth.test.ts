@@ -11,8 +11,11 @@ const apiKey = { apiUrl: "https://api.cast.ai", token: "castai_v1_key" };
 const subscription = () => CODEX_SUBSCRIPTION_ROUTE;
 const ordinary = () => CODEX_ORDINARY_ROUTE;
 
-function subscriptionRequest(headers: Record<string, string> = {}) {
-  return new Request(responses, { method: "POST", headers, body: "{}" });
+function subscriptionRequest(
+  headers: Record<string, string> = {},
+  pathname = "/openai/v1/responses",
+) {
+  return new Request(new URL(pathname, responses), { method: "POST", headers, body: "{}" });
 }
 
 test("planProxyAuth rejects a request with no sign-in at all", () => {
@@ -25,13 +28,30 @@ test("planProxyAuth rejects a request with no sign-in at all", () => {
   expect(plan.kind).toBe("unauthenticated");
 });
 
-test("planProxyAuth gives an ordinary model the saved Kimchi key alone", async () => {
+test("planProxyAuth gives an ordinary model without a ChatGPT login the saved Kimchi key alone", async () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest(),
+    pathname: "/openai/v1/responses",
+    model: "deepseek-v4",
+    routeFor: ordinary,
+    signIn: apiKey,
+  });
+  expect(plan.kind).toBe("authenticated");
+  if (plan.kind !== "authenticated") return;
+  expect(plan.subscription).toBe(false);
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer castai_v1_key",
+  });
+});
+
+test("planProxyAuth drops a ChatGPT login for a model the catalogue never listed", async () => {
+  // A ChatGPT login bars the org's own rows upstream, so an unlisted model must not carry one.
   const plan = planProxyAuth({
     request: subscriptionRequest({
       authorization: "Bearer header.payload.signature",
     }),
     pathname: "/openai/v1/responses",
-    model: "deepseek-v4",
+    model: "gpt-6.2-sol",
     routeFor: ordinary,
     signIn: apiKey,
   });
@@ -135,6 +155,40 @@ for (const authorization of [undefined, "Bearer kimchi-gateway"])
       Authorization: "Bearer castai_v1_key",
     });
   });
+
+test("planProxyAuth accepts both responses API paths for auto and preserves ChatGPT auth", async () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest(
+      { authorization: "Bearer header.payload.signature" },
+      "/openai/v1/codex/responses",
+    ),
+    pathname: "/openai/v1/codex/responses",
+    model: "auto",
+    routeFor: ordinary,
+    signIn: apiKey,
+  });
+  expect(plan.kind).toBe("authenticated");
+  if (plan.kind !== "authenticated") return;
+  expect(plan.subscription).toBe(true);
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer header.payload.signature",
+    "X-API-Key": "castai_v1_key",
+  });
+});
+
+test("planProxyAuth keeps explicit GPT models strict on OMP's responses path", () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest(
+      { authorization: "Bearer kimchi-gateway" },
+      "/openai/v1/codex/responses",
+    ),
+    pathname: "/openai/v1/codex/responses",
+    model: "gpt-6.1-sol",
+    routeFor: subscription,
+    signIn: apiKey,
+  });
+  expect(plan.kind).toBe("missing-subscription-credentials");
+});
 
 test("planProxyAuth refuses a subscription without a ChatGPT login or a usable Kimchi key", () => {
   const noLogin = planProxyAuth({

@@ -6,8 +6,24 @@ import type { GatewayModel } from "./gateway.ts";
 
 const CODEX_PROVIDER = "kimchi";
 const CODEX_PROVIDER_NAME = "Kimchi Gateway";
-const CHATGPT_FEED_PROVIDER = "chatgpt";
-const UNSUPPORTED_SUBSCRIPTION_MODEL = "gpt-5.3-codex";
+export const CHATGPT_FEED_PROVIDER = "chatgpt";
+export const UNSUPPORTED_SUBSCRIPTION_MODEL = "gpt-5.3-codex";
+
+/**
+ * Whether a feed model is usable by the harness reading it: a chatgpt-provider row needs that
+ * harness's own ChatGPT login — each presents only its own — and one slug the subscription
+ * backend cannot serve is never usable. The Codex catalogue and OMP's model list each drop
+ * what this refuses under their own login state.
+ */
+export function chatgptFeedModelUsable(
+  model: GatewayModel,
+  subscriptionAvailable: boolean,
+): boolean {
+  return (
+    model.provider !== CHATGPT_FEED_PROVIDER ||
+    (subscriptionAvailable && model.slug !== UNSUPPORTED_SUBSCRIPTION_MODEL)
+  );
+}
 const VIRTUAL_AUTO_MODEL = "auto";
 
 export type CodexRoute = "kimchi-dev" | "kimchi-dev/openai-codex";
@@ -351,16 +367,12 @@ export function buildCodexCatalog(
 ): CodexCatalog {
   const selected = new Map<string, { model: GatewayModel; route: CodexRoute }>();
   for (const model of models) {
-    const feedSubscription = model.provider === CHATGPT_FEED_PROVIDER;
-    if (
-      feedSubscription &&
-      (!subscriptionAvailable || model.slug === UNSUPPORTED_SUBSCRIPTION_MODEL)
-    )
-      continue;
+    if (!chatgptFeedModelUsable(model, subscriptionAvailable)) continue;
     // Virtual auto resolves per request across the account's eligible models, so it must carry the
     // ChatGPT login and organization through the subscription route whenever a login exists.
     const subscription =
-      feedSubscription || (model.slug === VIRTUAL_AUTO_MODEL && subscriptionAvailable);
+      model.provider === CHATGPT_FEED_PROVIDER ||
+      (model.slug === VIRTUAL_AUTO_MODEL && subscriptionAvailable);
     const route = subscription ? CODEX_SUBSCRIPTION_ROUTE : CODEX_ORDINARY_ROUTE;
     const existing = selected.get(model.slug);
     if (existing?.route === CODEX_SUBSCRIPTION_ROUTE || (existing && !subscription)) continue;

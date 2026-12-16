@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { buildAssets } from "../scripts/gen-assets.ts";
-import { clients, files, marketName, marketplaceManifest, plugin, stub } from "../src/packaging.ts";
+import {
+  clients,
+  files,
+  marketName,
+  marketplaceManifest,
+  ompExtensionTag,
+  plugin,
+  stub,
+} from "../src/packaging.ts";
 
 const root = join(import.meta.dir, "..");
 const manifestPath = (client: string) =>
@@ -42,6 +50,12 @@ test("the generated assets agree with the packager's names, manifests and payloa
     `plugins/${plugin}/codex/bin/kimchi-bridge`,
   ])
     expect(assets.files[bin]).toBe(stub);
+  // omp ships its payload and a wiring-tag receipt, with no marketplace of its own.
+  for (const path of files(join(root, "plugins", plugin, "omp"))) {
+    const rel = relative(root, path);
+    expect(assets.files[rel]).toBe(readFileSync(path, "utf8"));
+  }
+  expect(assets.files["markets/omp"]).toBe(ompExtensionTag(root) + "\n");
   expect(assets.files["install.sh"]).toBe(readFileSync(join(root, "install.sh"), "utf8"));
   expect(assets.files["bootstrap.sh"]).toBe(assets.files["install.sh"]);
   expect(assets.files["standalone"]).toBeDefined();
@@ -81,6 +95,28 @@ test("wiring names follow the wiring: the same inputs, the same name; any change
     writeFileSync(hooks, JSON.stringify({ hooks: {} }));
     expect(marketName(copy, "claude")).not.toBe(marketName(root, "claude"));
     expect(marketName(copy, "codex")).toBe(marketName(root, "codex"));
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+});
+
+test("the omp wiring tag follows the payload, not the marketplace wirings", () => {
+  expect(ompExtensionTag(root)).toBe(ompExtensionTag(root));
+  const copy = mkdtempSync(join(tmpdir(), "kimchi-bridge-omp-tag-"));
+  try {
+    for (const path of files(join(root, "plugins", plugin))) {
+      const target = join(copy, relative(root, path));
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, readFileSync(path));
+    }
+    expect(ompExtensionTag(copy)).toBe(ompExtensionTag(root));
+    expect(marketName(copy, "claude")).toBe(marketName(root, "claude"));
+    writeFileSync(
+      join(copy, "plugins", plugin, "omp", "index.js"),
+      "export default function other() {}\n",
+    );
+    expect(ompExtensionTag(copy)).not.toBe(ompExtensionTag(root));
+    expect(marketName(copy, "claude")).toBe(marketName(root, "claude"));
   } finally {
     rmSync(copy, { recursive: true, force: true });
   }

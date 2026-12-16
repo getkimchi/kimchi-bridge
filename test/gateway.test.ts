@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { PROXY_PLACEHOLDER } from "../src/proxy-auth.ts";
 import {
   claudeDesktop3pData,
   claudeSettingsPath,
@@ -46,7 +48,7 @@ import {
   stripCodexToml,
 } from "../src/codex.ts";
 import { credentialPath, loadCredential, saveCredential } from "../src/oauth.ts";
-import type { SignIn } from "../src/kimchi.ts";
+import { object, type SignIn } from "../src/kimchi.ts";
 import { tagFor } from "../src/request-tags.ts";
 import { DESKTOP_OAUTH_UPSTREAM } from "../src/desktop-oauth.ts";
 import type { DesktopTokenStore } from "../src/desktop-oauth-setup.ts";
@@ -200,6 +202,244 @@ const oauthSignIn: SignIn = {
   token: "id-token",
   organizationId: org,
 };
+
+function fakeOmpCli(hasAccounts: boolean): void {
+  const names = [
+    "PI_CODING_AGENT_DIR",
+    "KIMCHI_OMP_CLI",
+    "KIMCHI_OMP_TEST_HAS_ACCOUNTS",
+    "OPENAI_CODEX_OAUTH_TOKEN",
+    "PI_PROFILE",
+    "OMP_PROFILE",
+  ] as const;
+  const before = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const agent = join(root, "home", ".omp", "agent");
+  mkdirSync(agent, { recursive: true });
+  process.env.PI_CODING_AGENT_DIR = agent;
+  process.env.KIMCHI_OMP_CLI = join(root, "fake-omp.mjs");
+  process.env.KIMCHI_OMP_TEST_HAS_ACCOUNTS = String(hasAccounts);
+  delete process.env.OPENAI_CODEX_OAUTH_TOKEN;
+  delete process.env.PI_PROFILE;
+  delete process.env.OMP_PROFILE;
+  writeFileSync(
+    process.env.KIMCHI_OMP_CLI,
+    `#!${process.execPath}\nif (process.argv.includes("--version")) { console.log("omp/19.4.9"); process.exit(0); }\nif (process.argv.includes("--list")) {\n  if (process.env.KIMCHI_OMP_TEST_HAS_ACCOUNTS !== "true") { console.error('No OAuth accounts found for provider "openai-codex".'); process.exit(1); }\n  console.log("1. test-account"); process.exit(0);\n}\nprocess.exit(2);\n`,
+    { mode: 0o755 },
+  );
+  cleanups.push(() => {
+    for (const name of names) {
+      if (before[name] === undefined) delete process.env[name];
+      else process.env[name] = before[name];
+    }
+  });
+}
+
+const ompSettings = () =>
+  parseYaml(readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "config.yml"), "utf8"));
+const ompRows = () =>
+  (
+    parseYaml(readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8")).providers[
+      "openai-codex"
+    ].models as unknown[]
+  ).map((row) => object(row));
+
+test("enable lists the gateway's models in OMP without disturbing other providers", async () => {
+  fakeOmpCli(true);
+  oauthCredential();
+  const otherProvider = {
+    apiKey: "key-owned-by-user",
+    models: [{ id: "deepseek-v4", api: "openai-responses" }],
+  };
+  const path = join(process.env.PI_CODING_AGENT_DIR!, "models.yml");
+  writeFileSync(
+    path,
+    `providers:\n  other-provider:\n    apiKey: key-owned-by-user\n    models:\n      - id: deepseek-v4\n        api: openai-responses\n`,
+  );
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const chatGPT = chatGPTLogin();
+  const messages: string[] = [];
+  await enable(oauthSignIn, (message) => messages.push(message), null);
+
+  const installed = parseYaml(readFileSync(path, "utf8"));
+  expect(installed.providers["other-provider"]).toEqual(otherProvider);
+  expect(installed.providers["openai-codex"]).toMatchObject({
+    baseUrl: "http://127.0.0.1:8766/openai/v1",
+    api: "openai-codex-responses",
+    auth: "oauth",
+  });
+  expect(installed.providers["openai-codex"].apiKey).toBeUndefined();
+  expect(ompRows().map((row) => row.id)).toEqual([
+    "minimax-m3",
+    "kimi-k2.6",
+    "gpt-6.2-sol",
+    "auto",
+  ]);
+  expect(ompSettings().enabledModels).toEqual([
+    "openai-codex/minimax-m3",
+    "openai-codex/kimi-k2.6",
+    "openai-codex/gpt-6.2-sol",
+    "openai-codex/auto",
+  ]);
+  expect(loadGatewayState().previous?.omp).toBeDefined();
+  expect(messages.some((message) => message.includes("gateway models"))).toBe(true);
+  // Both harnesses hold a login here, so the Codex catalogue also carries the chatgpt rows.
+  expect(JSON.parse(readFileSync(codexCatalogPath(), "utf8")).routes["gpt-6.2-sol"]).toBe(
+    "kimchi-dev/openai-codex",
+  );
+
+  await disable();
+  const restored = parseYaml(readFileSync(path, "utf8"));
+  expect(restored.providers["other-provider"]).toEqual(otherProvider);
+  expect(restored.providers["openai-codex"]).toBeUndefined();
+  expect(ompSettings().enabledModels).toBeUndefined();
+  expect(readFileSync(join(root, "home", ".codex", "auth.json"), "utf8")).toBe(chatGPT);
+  expect(loadGatewayState().previous?.omp).toBeUndefined();
+});
+
+test("OMP without a ChatGPT account gets the ordinary models through the proxy placeholder", async () => {
+  fakeOmpCli(false);
+  oauthCredential();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  await enable(oauthSignIn, undefined, null);
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers["openai-codex"]).toMatchObject({
+    apiKey: PROXY_PLACEHOLDER,
+    api: "openai-codex-responses",
+  });
+  expect(installed.providers["openai-codex"].auth).toBeUndefined();
+  // Without a ChatGPT login on any wired client, the chatgpt-feed model stays out of the picker.
+  expect(ompRows().map((row) => row.id)).toEqual(["minimax-m3", "kimi-k2.6", "auto"]);
+  expect(ompSettings().enabledModels).toEqual([
+    "openai-codex/minimax-m3",
+    "openai-codex/kimi-k2.6",
+    "openai-codex/auto",
+  ]);
+});
+
+test("an OMP-only ChatGPT login lists the subscription models for OMP, not Codex CLI", async () => {
+  fakeOmpCli(true);
+  kimchiKey("castai_v1_key");
+  // No ~/.codex/auth.json is written: only OMP holds the ChatGPT login, as in the container.
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" }, undefined, null);
+  // OMP presents its own OAuth, so its picker keeps the chatgpt rows and their auth.
+  expect(ompRows().map((row) => row.id)).toEqual([
+    "minimax-m3",
+    "kimi-k2.6",
+    "gpt-6.2-sol",
+    "auto",
+  ]);
+  expect(ompSettings().enabledModels).toContain("openai-codex/gpt-6.2-sol");
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers["openai-codex"]).toMatchObject({ auth: "oauth" });
+  // Codex CLI has no ChatGPT token to present: its catalogue drops the subscription row, and
+  // auto rides the ordinary route, where its per-request choice adapts to the missing login.
+  const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
+  expect(catalog.routes["gpt-6.2-sol"]).toBeUndefined();
+  expect(catalog.routes.auto).toBe("kimchi-dev");
+  // The feed's subscription-routable slugs persist harness-independently for the proxy.
+  expect(loadGatewayState().subscriptionModels).toContain("gpt-6.2-sol");
+  // The proxy keeps a ChatGPT login for OMP's explicit chatgpt rows even though the Codex
+  // catalogue — gated by the Codex CLI's own missing login — carries no subscription route.
+  const seen: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    seen.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    await request.text();
+    return Response.json({ ok: true });
+  });
+  await proxyRequest(
+    new Request("http://127.0.0.1:8766/openai/v1/codex/responses", {
+      method: "POST",
+      headers: { authorization: "Bearer header.payload.signature" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    }),
+    upstream,
+  );
+  expect(seen).toEqual([
+    { authorization: "Bearer header.payload.signature", key: "castai_v1_key" },
+  ]);
+});
+
+test("a Codex-only ChatGPT login lists the subscription models for Codex, not OMP", async () => {
+  fakeOmpCli(false);
+  kimchiKey("castai_v1_key");
+  chatGPTLogin();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" }, undefined, null);
+  const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
+  expect(catalog.routes["gpt-6.2-sol"]).toBe("kimchi-dev/openai-codex");
+  expect(catalog.routes.auto).toBe("kimchi-dev/openai-codex");
+  // OMP cannot present Codex CLI's token: its picker keeps only the rows it can authenticate,
+  // through the proxy placeholder.
+  expect(ompRows().map((row) => row.id)).toEqual(["minimax-m3", "kimi-k2.6", "auto"]);
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers["openai-codex"]).toMatchObject({ apiKey: PROXY_PLACEHOLDER });
+  expect(installed.providers["openai-codex"].auth).toBeUndefined();
+});
+
+test("disable completes when OMP's config cannot be restored", async () => {
+  fakeOmpCli(true);
+  kimchiKey("castai_v1_key");
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const messages: string[] = [];
+  await enable(
+    { apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_key" },
+    (message) => messages.push(message),
+    null,
+  );
+  writeFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "providers: [broken\n");
+  await disable((message) => messages.push(message));
+  expect(messages.some((message) => message.includes("OMP was not restored"))).toBe(true);
+  // The teardown still completed: the proxy mode is off and the state cleared.
+  expect(loadGatewayState().enabled).toBe(false);
+});
+
+test("an existing Codex override warns and leaves OMP config untouched while other clients are enabled", async () => {
+  fakeOmpCli(true);
+  oauthCredential();
+  const path = join(process.env.PI_CODING_AGENT_DIR!, "models.yml");
+  const before = "providers:\n  openai-codex:\n    baseUrl: https://chatgpt.example.invalid/v1\n";
+  writeFileSync(path, before);
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const messages: string[] = [];
+  await enable(oauthSignIn, (message) => messages.push(message), null);
+  expect(readFileSync(path, "utf8")).toBe(before);
+  expect(messages.some((message) => message.includes("already has an openai-codex override"))).toBe(
+    true,
+  );
+  expect(loadGatewayState().enabled).toBe(true);
+});
 
 test("buildCodexCatalog falls back to the slug when display_name is empty (blank picker rows)", () => {
   const catalog = buildCodexCatalog([
@@ -1658,7 +1898,7 @@ test("proxyRequest injects the fresh bearer and org header, passes the body, and
   expect(seen.type).toBe("application/json");
 });
 
-test("proxyRequest forwards ChatGPT OAuth and a Kimchi API key only for subscription routes", async () => {
+test("proxyRequest forwards ChatGPT OAuth and a Kimchi API key together on the responses path", async () => {
   kimchiKey("castai_v1_key");
   catalogRoutes({ "gpt-5.4": "kimchi-dev/openai-codex" });
   let seen: {
@@ -1696,6 +1936,46 @@ test("proxyRequest forwards ChatGPT OAuth and a Kimchi API key only for subscrip
     key: "castai_v1_key",
     custom: "preserved",
   });
+});
+
+test("proxyRequest normalizes OMP Responses and tags auto with both credentials", async () => {
+  kimchiKey("castai_v1_key");
+  catalogRoutes({ auto: "kimchi-dev/openai-codex" });
+  let seen: {
+    path: string;
+    authorization: string | null;
+    key: string | null;
+    model: unknown;
+    tags: string | null;
+  };
+  const upstream = server(async (request) => {
+    const body = (await request.json()) as { model?: unknown };
+    seen = {
+      path: new URL(request.url).pathname,
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+      model: body.model,
+      tags: request.headers.get("x-tags"),
+    };
+    return Response.json({ id: "resp_omp", object: "response" });
+  });
+  const response = await proxyRequest(
+    new Request("http://127.0.0.1:8766/openai/v1/codex/responses?client=omp", {
+      method: "POST",
+      headers: { authorization: "Bearer header.payload.signature" },
+      body: JSON.stringify({ model: "auto", input: "hi" }),
+    }),
+    upstream,
+  );
+  expect(response.status).toBe(200);
+  expect(seen!).toEqual({
+    path: "/openai/v1/responses",
+    authorization: "Bearer header.payload.signature",
+    key: "castai_v1_key",
+    model: "auto",
+    tags: `kimchi-request:${response.headers.get("request-id")}`,
+  });
+  expect(await recorded("resp_omp")).toBe(seen!.tags!.slice("kimchi-request:".length));
 });
 
 test("proxyRequest refreshes SSO before using its access token for a subscription", async () => {
@@ -1756,7 +2036,7 @@ test("proxyRequest refreshes SSO before using its access token for a subscriptio
   });
 });
 
-test("proxyRequest discards ChatGPT OAuth for ordinary and unknown models", async () => {
+test("proxyRequest keeps a ChatGPT login for subscription routes and drops it for the rest", async () => {
   kimchiKey("castai_v1_key");
   catalogRoutes({ deepseek: "kimchi-dev", "gpt-5.4": "kimchi-dev/openai-codex" });
   const seen: Array<{ path: string; authorization: string | null; key: string | null }> = [];
@@ -1772,6 +2052,7 @@ test("proxyRequest discards ChatGPT OAuth for ordinary and unknown models", asyn
   for (const [model, path] of [
     ["deepseek", "/openai/v1/responses"],
     ["not-in-the-snapshot", "/openai/v1/responses"],
+    ["gpt-5.4", "/openai/v1/responses"],
     ["gpt-5.4", "/anthropic/v1/messages"],
   ])
     await proxyRequest(
@@ -1785,8 +2066,95 @@ test("proxyRequest discards ChatGPT OAuth for ordinary and unknown models", asyn
   expect(seen).toEqual([
     { path: "/openai/v1/responses", authorization: "Bearer castai_v1_key", key: null },
     { path: "/openai/v1/responses", authorization: "Bearer castai_v1_key", key: null },
+    {
+      path: "/openai/v1/responses",
+      authorization: "Bearer header.payload.signature",
+      key: "castai_v1_key",
+    },
     { path: "/anthropic/v1/messages", authorization: "Bearer castai_v1_key", key: null },
   ]);
+});
+
+test("the proxy classifies subscription routes from the persisted feed, not the codex catalogue", async () => {
+  kimchiKey("castai_v1_key");
+  saveGatewayState({ subscriptionModels: ["gpt-5.4"] });
+  const seen: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    seen.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    await request.text();
+    return Response.json({ ok: true });
+  });
+  for (const model of ["gpt-5.4", "deepseek"])
+    await proxyRequest(
+      new Request("http://127.0.0.1:8766/openai/v1/responses", {
+        method: "POST",
+        headers: { authorization: "Bearer header.payload.signature" },
+        body: JSON.stringify({ model, input: "hi" }),
+      }),
+      upstream,
+    );
+  expect(seen).toEqual([
+    { authorization: "Bearer header.payload.signature", key: "castai_v1_key" },
+    { authorization: "Bearer castai_v1_key", key: null },
+  ]);
+});
+
+test("the proxy's credential matrix across both harnesses' requests", async () => {
+  kimchiKey("castai_v1_key");
+  saveGatewayState({ subscriptionModels: ["gpt-6.2-sol"] });
+  const forwarded: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    await request.text();
+    forwarded.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    return Response.json({ ok: true });
+  });
+  // One pool, one rule: auto and the chatgpt-provider row carry the presenting harness's
+  // ChatGPT login beside the Kimchi key; the ordinary row carries the key alone; a
+  // subscription row without a presented login is refused with setup guidance. The harness
+  // only decides which Responses path it posts to — the credential plan is the same fact
+  // about the model either way.
+  const dual = { authorization: "Bearer header.payload.signature", key: "castai_v1_key" };
+  const keyOnly = { authorization: "Bearer castai_v1_key", key: null };
+  const cells: Array<{
+    model: string;
+    login: boolean;
+    want: { authorization: string | null; key: string | null } | "refused";
+  }> = [
+    { model: "auto", login: true, want: dual },
+    { model: "auto", login: false, want: keyOnly },
+    { model: "gpt-6.2-sol", login: true, want: dual },
+    { model: "gpt-6.2-sol", login: false, want: "refused" },
+    { model: "minimax-m3", login: true, want: keyOnly },
+    { model: "minimax-m3", login: false, want: keyOnly },
+  ];
+  for (const path of ["/openai/v1/responses", "/openai/v1/codex/responses"]) {
+    for (const cell of cells) {
+      const before = forwarded.length;
+      const response = await proxyRequest(
+        new Request(`http://127.0.0.1:8766${path}`, {
+          method: "POST",
+          headers: {
+            authorization: cell.login ? "Bearer header.payload.signature" : "Bearer kimchi-gateway",
+          },
+          body: JSON.stringify({ model: cell.model, input: "hi" }),
+        }),
+        upstream,
+      );
+      if (cell.want === "refused") {
+        expect(response.status).toBe(401);
+        expect(forwarded.length).toBe(before);
+      } else {
+        expect(response.status).toBe(200);
+        expect(forwarded.slice(-1)[0]).toEqual(cell.want);
+      }
+    }
+  }
 });
 
 test("proxyRequest refuses subscription routes without both usable credentials", async () => {
