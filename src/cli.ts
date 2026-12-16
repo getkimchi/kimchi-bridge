@@ -414,10 +414,12 @@ export async function run(
             ask && (() => ask("Claude subscription provider name from your Kimchi organization: ")),
           verify:
             ask &&
-            (async () =>
+            (async (selectedMode) =>
               ["y", "yes"].includes(
                 (
-                  await ask("Send one short Claude plan request to verify inference? [y/N] ")
+                  await ask(
+                    `Send one short Claude ${selectedMode === "plan" ? "plan" : "API-key"} request to verify inference? [y/N] `,
+                  )
                 ).toLowerCase(),
               )),
         },

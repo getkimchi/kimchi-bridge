@@ -2895,6 +2895,116 @@ test("Desktop picker aliases use real usage-based models over the shared Anthrop
   );
 });
 
+test.each([
+  ["plan", "sso"],
+  ["plan", "api-key"],
+  ["usage-based", "sso"],
+  ["usage-based", "api-key"],
+] as const)(
+  "combined Claude %s with Kimchi %s routes each picker selection",
+  async (mode, kind) => {
+    const key = "castai_v1_combined-fixture";
+    if (kind === "sso") oauthCredential();
+    else kimchiKey(key);
+    desktopInstalled();
+    const claude = sharedModels[0].id;
+    const custom = "glm-5.3";
+    const alias = "claude-kimchi-9691a990ed008a6a0ce0";
+    const provider = "selected-anthropic";
+    const token = "sk-ant-oat01-shared-fixture";
+    const calls: {
+      model: string;
+      path: string;
+      headers: Headers;
+      body: Record<string, unknown>;
+    }[] = [];
+    const upstream = server(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/v1/models/metadata")
+        return Response.json({
+          models: [
+            ...sonnet,
+            { ...sonnet[0], slug: "claude-unavailable" },
+            ...[custom, "auto"].map((slug) => ({ ...models[0], slug, display_name: slug })),
+            { ...models[0], deprecated_at: "2026-11-17T14:00:00Z" },
+          ],
+        });
+      if (path === "/v1/models") {
+        expect(request.headers.get("x-provider-name")).toBe(provider);
+        return Response.json({
+          data: [{ id: claude, provider: "anthropic", provider_name: provider }],
+        });
+      }
+      const body = (await request.json()) as Record<string, unknown> & { model: string };
+      calls.push({ model: body.model, body, path, headers: request.headers });
+      return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    process.env.KIMCHI_BASE_URL = upstream;
+    const store: DesktopTokenStore = {
+      get: async () => token,
+      save: async () => {},
+      remove: async () => {},
+    };
+    await setupSharedClaude({ mode, provider, store, acquire: async () => token });
+    const routing = loadGatewayState().claudeRouting!;
+    expect(pickerInSettings()?.options?.map(({ model }) => model)).toEqual([
+      claude,
+      custom,
+      "auto",
+    ]);
+    expect(desktopEntry().inferenceModels).toEqual([
+      { name: claude },
+      { name: alias, labelOverride: custom },
+      { name: "claude-kimchi-929260ad9b9ea9fe0f35", labelOverride: "auto" },
+    ]);
+    await expect(
+      setupSharedClaude({ desktopOnly: true, mode, provider: "wrong", store }),
+    ).rejects.toThrow("shared Claude provider");
+    expect(loadGatewayState().claudeRouting).toEqual(routing);
+    await withSharedDaemon(routing, async (url) => {
+      for (const [model, suffix] of [
+        [claude, ""],
+        [claude, "/count_tokens"],
+        [custom, ""],
+        [alias, ""],
+        ["auto", ""],
+      ]) {
+        const response = await fetch(`${url}/anthropic/v1/messages${suffix}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${routing.localKey}`,
+            "x-provider-name": "caller-override",
+          },
+          body: JSON.stringify({ model, stream: true }),
+        });
+        expect(response.status).toBe(200);
+        expect(await response.text()).toContain("event: message_stop");
+      }
+      const excluded = await fetch(`${url}/anthropic/v1/messages`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${routing.localKey}` },
+        body: JSON.stringify({ model: "claude-unavailable" }),
+      });
+      expect(excluded.status).toBe(404);
+      await excluded.body?.cancel();
+    });
+    expect(calls.map(({ model }) => model)).toEqual([claude, claude, custom, custom, "auto"]);
+    for (const { model, headers } of calls) {
+      const usesPlan = mode === "plan" && model === claude;
+      expect(headers.get("x-provider-name")).toBe(model === claude ? provider : null);
+      expect(headers.get("authorization")).toBe(
+        `Bearer ${usesPlan ? token : kind === "sso" ? "id-token" : key}`,
+      );
+      expect(headers.get("x-kimchi-authorization")).toBe(
+        usesPlan && kind === "sso" ? "Bearer id-token" : null,
+      );
+      expect(headers.get("x-api-key")).toBe(usesPlan && kind === "api-key" ? key : null);
+    }
+  },
+);
+
 test("shared plan reauthorization preserves CLI settings and rolls back a rejected token", async () => {
   kimchiKey("castai_v1_shared-plan");
   desktopInstalled();
@@ -2924,7 +3034,10 @@ test("shared plan reauthorization preserves CLI settings and rolls back a reject
   await setupSharedClaude(options);
   const first = loadGatewayState();
   expect(first.claudeRouting?.mode).toBe("plan");
-  expect(first.claudeRouting?.models.map(({ id }) => id)).toEqual([sharedModels[0].id]);
+  expect(first.claudeRouting?.models.map(({ id }) => id)).toEqual([
+    sharedModels[0].id,
+    ...models.map(({ slug }) => slug),
+  ]);
   expect(testRequests).toBe(0);
   const cliPaths = [claudeSettingsPath(), codexConfigPath(), codexCatalogPath()];
   const cliBefore = cliPaths.map((path) => readFileSync(path, "utf8"));

@@ -72,18 +72,24 @@ Your local records and the plugin files stay in `~/.local/state/kimchi-bridge` a
 ### Claude Code and Desktop setup
 
 Run `kimchi bridge setup` to configure Claude Code and Claude Desktop with one
-Kimchi sign-in, one local gateway, and one shared Claude billing mode. Choose
-**usage-based** for Kimchi gateway billing, or **plan** on macOS to authorize a
-Claude account and workspace. Both modes accept a saved Kimchi API key or Kimchi
+Kimchi sign-in and one local gateway. Choose **usage-based** for regular Kimchi
+routing, or **plan** on macOS to authorize a Claude account and workspace. In
+usage-based mode, `--provider` selects an Anthropic provider whose API key is
+already configured in Kimchi. Both modes accept a saved Kimchi API key or Kimchi
 SSO sign-in. On a fresh noninteractive install, setup defaults to usage-based.
 Subsequent runs reuse the saved mode unless you choose a different one.
 
 ```sh
 kimchi bridge setup --mode usage-based
+kimchi bridge setup --mode usage-based --provider YOUR_ANTHROPIC_API_KEY_PROVIDER
 kimchi bridge setup --mode plan --provider YOUR_SUBSCRIPTION_PROVIDER
 kimchi bridge setup claude-desktop
 kimchi bridge setup claude-desktop --reauthorize
 ```
+
+With a selected Anthropic provider, both clients show its active Claude models
+alongside regular Kimchi models. Choosing a Claude model uses that provider.
+Choosing a Kimchi model, including Auto, uses regular Kimchi routing and billing.
 
 Plan setup opens `claude setup-token` and saves the authorization in macOS
 Keychain. Choose the Claude workspace you want both clients to use. By default,
