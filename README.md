@@ -69,31 +69,54 @@ Your local records and the plugin files stay in `~/.local/state/kimchi-bridge` a
 
 ## Use
 
-### Claude Desktop subscription setup
+### Claude Code and Desktop setup
 
-On macOS, `kimchi bridge setup` enrolls Claude Desktop when a saved Kimchi API
-key or Kimchi SSO sign-in can list Claude models on `teams-test` at
-`llm.kimchi.dev`. Setup runs `claude setup-token` and asks you to approve the
-workspace to use in your browser.
-When setup finishes, quit and reopen Claude Desktop. Its picker uses the
-`teams-test` catalog. The regular bridge daemon pins Desktop requests to
-`teams-test` and disables provider and model fallback.
+Run `kimchi bridge setup` to configure Claude Code and Claude Desktop with one
+Kimchi sign-in, one local gateway, and one shared Claude billing mode. Choose
+**usage-based** for Kimchi gateway billing, or **plan** on macOS to authorize a
+Claude account and workspace. Both modes accept a saved Kimchi API key or Kimchi
+SSO sign-in. On a fresh noninteractive install, setup defaults to usage-based.
+Subsequent runs reuse the saved mode unless you choose a different one.
 
-The bridge stores the Claude token in macOS Keychain and reuses it on later
-runs. On macOS, `kimchi bridge setup claude-desktop` sets up Desktop or refreshes
-its model picker independently. Anthropic documents a one-year token lifetime.
-To replace the token or switch workspaces, run
-`kimchi bridge setup claude-desktop --reauthorize`. To restore the original
-Desktop profile and remove the saved token, run `kimchi-bridge gateway disable`
-and restart Desktop.
+```sh
+kimchi bridge setup --mode usage-based
+kimchi bridge setup --mode plan --provider YOUR_SUBSCRIPTION_PROVIDER
+kimchi bridge setup claude-desktop
+kimchi bridge setup claude-desktop --reauthorize
+```
+
+Plan setup opens `claude setup-token` and saves the authorization in macOS
+Keychain. Choose the Claude workspace you want both clients to use. By default,
+plan requests use only the selected subscription provider. At setup, you can
+approve one short inference check. Setup reports when inference is still
+unverified. Plan access depends on the selected workspace's policies. When
+updating a split setup from an older bridge, confirm the new shared mode. Setup
+asks for fresh Claude authorization if it cannot verify that the legacy token
+belongs to the same Kimchi sign-in and subscription provider.
+
+To opt in to usage-based fallback for Claude Code, add
+`X-Fallback-Models: YOUR_FALLBACK_MODEL` to `env.ANTHROPIC_CUSTOM_HEADERS` in
+`~/.claude/settings.json`. Separate it from any existing headers with a newline
+(`\n` in JSON). For shared plan requests carrying this header, the gateway selects
+providers for the requested model and fallback chain. The requested model is
+first in the chain, and the fallback may incur Kimchi usage-based charges.
+
+Desktop-only setup updates the Desktop profile and leaves the CLI settings
+alone. Reauthorization replaces the shared Claude authorization, so Claude Code
+also uses the new workspace if you enrolled it before. Quit and reopen Claude
+Desktop after setup. Run `kimchi-bridge gateway status` to see the configured
+mode, upstream, and enrolled clients. Run `kimchi-bridge gateway disable` to
+restore the previous client configuration and remove the saved Claude token.
+
+Set `KIMCHI_BASE_URL` when running setup to select another Kimchi gateway. The
+bridge saves the selected URL for both discovery and inference, including after
+it restarts. Use HTTPS for a remote gateway. Loopback HTTP is supported for a
+local port-forward.
 
 The subscription flow requires Anthropic authorization for Kimchi to handle
 Claude.ai credentials. See Anthropic’s
 [credential-use rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
 and [Desktop gateway authentication](https://claude.com/docs/third-party/claude-desktop/gateway#choose-an-authentication-approach).
-
-If you ran the earlier foreground experiment with
-`kimchi-bridge gateway desktop-oauth`, stop it with Ctrl+C before running setup.
 
 ### Sign in
 

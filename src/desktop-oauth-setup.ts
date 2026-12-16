@@ -185,6 +185,7 @@ export async function prepareDesktopSubscription(options: {
   kimchiAuth: DesktopGatewayAuth | undefined;
   renew: boolean;
   loadModels?: typeof fetchDesktopOAuthModels;
+  route?: { upstream: string; provider: string; localKey: string };
   acquire: () => Promise<string>;
   store: DesktopTokenStore;
 }): Promise<DesktopSubscription | undefined> {
@@ -198,12 +199,15 @@ export async function prepareDesktopSubscription(options: {
   }
   const models = await (options.loadModels ?? fetchDesktopOAuthModels)(
     kimchiAuth,
-    DESKTOP_OAUTH_UPSTREAM,
-    !previous && !renew,
+    options.route?.upstream ?? DESKTOP_OAUTH_UPSTREAM,
+    !options.route && !previous && !renew,
+    options.route?.provider,
   );
   if (!models.length) return;
-  if (previous && !renew && (await store.get(previous.credentialId)))
-    return { ...previous, models };
+  if (previous && !renew) {
+    const token = await store.get(previous.credentialId);
+    if (token && isSetupToken(token)) return { ...previous, models };
+  }
 
   const token = await acquire();
   if (!isSetupToken(token))
@@ -217,7 +221,8 @@ export async function prepareDesktopSubscription(options: {
   }
   return {
     credentialId,
-    localKey: previous?.localKey ?? randomBytes(32).toString("base64url"),
+    localKey:
+      options.route?.localKey ?? previous?.localKey ?? randomBytes(32).toString("base64url"),
     models,
   };
 }
