@@ -14,7 +14,11 @@ const RESPONSES_PATH = "/openai/v1/responses";
 export type ProxyAuthPlan =
   | { kind: "unauthenticated" }
   | { kind: "missing-subscription-credentials" }
-  | { kind: "authenticated"; subscription: boolean; headers(): Promise<Record<string, string>> };
+  | {
+      kind: "authenticated";
+      subscription: boolean;
+      headers(): Promise<Record<string, string>>;
+    };
 
 export interface ProxyAuthInput {
   request: Request;
@@ -28,23 +32,26 @@ export interface ProxyAuthInput {
 /**
  * Decides which credential a proxied request carries. A subscription call keeps the incoming ChatGPT login and adds a
  * Kimchi credential beside it, because the login owns `Authorization`; every other call drops that login and uses the
- * saved Kimchi sign-in alone.
+ * saved Kimchi sign-in alone. Auto can use either route at any time, regardless of the route fixed at setup.
  */
 export function planProxyAuth(input: ProxyAuthInput): ProxyAuthPlan {
   const { credential, signIn } = input;
   if (!credential && !signIn?.token) return { kind: "unauthenticated" };
-  const subscription =
-    input.pathname === RESPONSES_PATH && input.routeFor(input.model) === CODEX_SUBSCRIPTION_ROUTE;
-  if (!subscription)
+  const responses = input.pathname === RESPONSES_PATH;
+  const auto = responses && input.model === "auto";
+  const subscriptionRoute = responses && input.routeFor(input.model) === CODEX_SUBSCRIPTION_ROUTE;
+  const chatGPT = responses ? chatGPTAuthorization(input.request) : undefined;
+  const key = credential ? undefined : subscriptionKey(signIn);
+  const usable = key || (credential?.orgId ? bearerToken(credential) : "");
+  const subscription = responses && (auto || subscriptionRoute) && Boolean(chatGPT && usable);
+  if (subscriptionRoute && !auto && !subscription)
+    return { kind: "missing-subscription-credentials" };
+  if (!subscription || !chatGPT)
     return {
       kind: "authenticated",
       subscription: false,
       headers: async () => (credential ? gatewayHeaders(await ensureFresh()) : keyHeaders(signIn!)),
     };
-  const chatGPT = chatGPTAuthorization(input.request);
-  const key = credential ? undefined : subscriptionKey(signIn);
-  const usable = key || (credential?.orgId ? bearerToken(credential) : "");
-  if (!chatGPT || !usable) return { kind: "missing-subscription-credentials" };
   return {
     kind: "authenticated",
     subscription: true,
@@ -69,7 +76,9 @@ function subscriptionKey(signIn: SignIn | undefined): string | undefined {
 
 /** The gateway auth for Kimchi's API-key sign-in: its bearer, and its SSO organization when it has one. */
 export function keyHeaders(signIn: SignIn): Record<string, string> {
-  const headers: Record<string, string> = { Authorization: `Bearer ${signIn.token}` };
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${signIn.token}`,
+  };
   if (signIn.organizationId) headers[ORGANIZATION_HEADER] = signIn.organizationId;
   return headers;
 }

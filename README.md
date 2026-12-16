@@ -69,6 +69,32 @@ Your local records and the plugin files stay in `~/.local/state/kimchi-bridge` a
 
 ## Use
 
+### Claude Desktop subscription setup
+
+On macOS, `kimchi bridge setup` enrolls Claude Desktop when a saved Kimchi API
+key or Kimchi SSO sign-in can list Claude models on `teams-test` at
+`llm.kimchi.dev`. Setup runs `claude setup-token` and asks you to approve the
+workspace to use in your browser.
+When setup finishes, quit and reopen Claude Desktop. Its picker uses the
+`teams-test` catalog. The regular bridge daemon pins Desktop requests to
+`teams-test` and disables provider and model fallback.
+
+The bridge stores the Claude token in macOS Keychain and reuses it on later
+runs. On macOS, `kimchi bridge setup claude-desktop` sets up Desktop or refreshes
+its model picker independently. Anthropic documents a one-year token lifetime.
+To replace the token or switch workspaces, run
+`kimchi bridge setup claude-desktop --reauthorize`. To restore the original
+Desktop profile and remove the saved token, run `kimchi-bridge gateway disable`
+and restart Desktop.
+
+The subscription flow requires Anthropic authorization for Kimchi to handle
+Claude.ai credentials. See Anthropic’s
+[credential-use rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
+and [Desktop gateway authentication](https://claude.com/docs/third-party/claude-desktop/gateway#choose-an-authentication-approach).
+
+If you ran the earlier foreground experiment with
+`kimchi-bridge gateway desktop-oauth`, stop it with Ctrl+C before running setup.
+
 ### Sign in
 
 There is nothing to set up: the plugins report with your Kimchi sign-in. They use the API key in `KIMCHI_API_KEY` or `~/.config/kimchi/config.json`, or else your Kimchi SSO login, in Kimchi's region. To sign in or switch accounts, run `kimchi`. Without Kimchi, sign in with `kimchi-bridge login`, described below.
@@ -88,7 +114,8 @@ A successful sign-in also routes Claude Code and Codex model requests through th
 For Codex, `kimchi bridge setup` (or `kimchi-bridge gateway enable`) is the only setup step. It fetches the organization's model feed, writes `~/.codex/config.toml` with one loopback provider plus `~/.codex/model_catalog.json`, and makes the bridge's own sidecar available as that provider's upstream. The real Kimchi credential never appears in the generated TOML: the provider carries a placeholder and the sidecar supplies the live credential per request, so nothing is exported and no manual process step is involved.
 
 - **Sign-in.** A saved Kimchi API key, or a CAST AI SSO credential that carries an organization, serves ordinary models. Supported subscription models join the same picker once Codex itself is logged in to ChatGPT.
-- **Credentials per model.** Ordinary and unknown models use the Kimchi sign-in alone, and any ChatGPT credential on the request is dropped. Subscription models keep the incoming ChatGPT `Authorization` and add the Kimchi credential as `X-API-Key`, plus `X-CastAi-Organization-Id` under SSO. Every request uses `/openai/v1/responses`.
+- **Auto model.** The virtual `auto` model uses the subscription route whenever a ChatGPT login exists, so its per-request choice can include the account's ChatGPT models. Without one, `auto` stays on ordinary models. On each request, a presented ChatGPT token enables both credentials and an absent or placeholder token selects Kimchi auth alone, so logging in or out later needs no setup rerun.
+- **Credentials per model.** Ordinary and unknown models use the Kimchi sign-in alone, and any ChatGPT credential on the request is dropped. Subscription models (including `auto` when routed that way) keep the incoming ChatGPT `Authorization` and add the Kimchi credential as `X-API-Key`, plus `X-CastAi-Organization-Id` under SSO. Every request uses `/openai/v1/responses`.
 - **Search.** Each catalogue entry sets `supports_search_tool = true`, with `web_search_tool_type = "text_and_image"` on subscription models and `"text"` on ordinary models. Search works only where the gateway can serve it; the bridge configures no search provider of its own, and `web_search` and `web_search_preview` request bodies pass through unchanged.
 - **What setup leaves alone.** Your own `web_search` mode, `[features]`, plugins and projects stay as they are, and repeated runs are idempotent: setup refreshes the catalogue, and disable restores the previous provider settings.
 - **Picker rows.** The bridge only refreshes rows it wrote. A row you edited stays yours, whether the stored snapshot is a compact fingerprint or the full row from an older state file.

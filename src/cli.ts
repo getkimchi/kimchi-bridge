@@ -297,6 +297,15 @@ export async function run(
     const gateway = await import("./gateway.ts");
     const verb = args[1];
     const message = (text: string) => output(text + "\n");
+    if (verb === "desktop-oauth") {
+      if (args.length !== 2 || process.stdin.isTTY)
+        throw new Error(
+          "usage: supply a Claude setup-token on stdin to kimchi-bridge gateway desktop-oauth",
+        );
+      const { runDesktopOAuth } = await import("./desktop-oauth.ts");
+      await runDesktopOAuth((await stdin(4096)).toString("utf8").trim(), message);
+      return;
+    }
     if (verb === "run") {
       await gateway.runDaemon();
       return;
@@ -317,8 +326,32 @@ export async function run(
       output("Gateway proxy stopped.\n");
       return;
     }
-    if (verb === "enable") {
-      await gateway.enable(signIn(), message);
+    if (verb === "enable" || verb === "setup-claude-desktop") {
+      const desktopOnly = verb === "setup-claude-desktop";
+      if (
+        desktopOnly &&
+        (args.length > 3 || (args[2] !== undefined && args[2] !== "--reauthorize"))
+      )
+        throw new Error("usage: kimchi-bridge gateway setup-claude-desktop [--reauthorize]");
+      if (!desktopOnly && args.length !== 2) throw new Error("usage: kimchi-bridge gateway enable");
+      if (desktopOnly && process.platform !== "darwin")
+        throw new Error("Claude Desktop subscription setup requires macOS.");
+      const desktop =
+        process.platform === "darwin" ? await import("./desktop-oauth-setup.ts") : undefined;
+      const setup = desktop && {
+        renew: desktopOnly && args[2] === "--reauthorize",
+        store: desktop.desktopTokenStore,
+        acquire: () => {
+          const claude = Bun.which("claude");
+          if (!claude || !process.stdin.isTTY)
+            throw new Error(
+              "Open a terminal with Claude Code installed, then rerun Kimchi Bridge setup.",
+            );
+          return desktop.acquireDesktopToken(claude, message);
+        },
+      };
+      if (desktopOnly && setup) await gateway.setupClaudeDesktop(setup, message);
+      else await gateway.enable(signIn(), message, undefined, setup);
       return;
     }
     if (verb === "disable") {
@@ -329,7 +362,9 @@ export async function run(
       output(JSON.stringify(await gateway.status()) + "\n");
       return;
     }
-    throw new Error("usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable");
+    throw new Error(
+      "usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable|setup-claude-desktop|desktop-oauth",
+    );
   }
   if (command === "install") {
     if (!["claude", "codex", "both"].includes(args[1] ?? ""))
