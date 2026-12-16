@@ -346,6 +346,30 @@ test("an OMP-only ChatGPT login lists the subscription models for OMP, not Codex
   const catalog = JSON.parse(readFileSync(codexCatalogPath(), "utf8"));
   expect(catalog.routes["gpt-6.2-sol"]).toBeUndefined();
   expect(catalog.routes.auto).toBe("kimchi-dev");
+  // The feed's subscription-routable slugs persist harness-independently for the proxy.
+  expect(loadGatewayState().subscriptionModels).toContain("gpt-6.2-sol");
+  // The proxy keeps a ChatGPT login for OMP's explicit chatgpt rows even though the Codex
+  // catalogue — gated by the Codex CLI's own missing login — carries no subscription route.
+  const seen: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    seen.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    await request.text();
+    return Response.json({ ok: true });
+  });
+  await proxyRequest(
+    new Request("http://127.0.0.1:8766/openai/v1/codex/responses", {
+      method: "POST",
+      headers: { authorization: "Bearer header.payload.signature" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    }),
+    upstream,
+  );
+  expect(seen).toEqual([
+    { authorization: "Bearer header.payload.signature", key: "castai_v1_key" },
+  ]);
 });
 
 test("a Codex-only ChatGPT login lists the subscription models for Codex, not OMP", async () => {
@@ -1996,6 +2020,33 @@ test("proxyRequest keeps a ChatGPT login for subscription routes and drops it fo
       key: "castai_v1_key",
     },
     { path: "/anthropic/v1/messages", authorization: "Bearer castai_v1_key", key: null },
+  ]);
+});
+
+test("the proxy classifies subscription routes from the persisted feed, not the codex catalogue", async () => {
+  kimchiKey("castai_v1_key");
+  saveGatewayState({ subscriptionModels: ["gpt-5.4"] });
+  const seen: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    seen.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    await request.text();
+    return Response.json({ ok: true });
+  });
+  for (const model of ["gpt-5.4", "deepseek"])
+    await proxyRequest(
+      new Request("http://127.0.0.1:8766/openai/v1/responses", {
+        method: "POST",
+        headers: { authorization: "Bearer header.payload.signature" },
+        body: JSON.stringify({ model, input: "hi" }),
+      }),
+      upstream,
+    );
+  expect(seen).toEqual([
+    { authorization: "Bearer header.payload.signature", key: "castai_v1_key" },
+    { authorization: "Bearer castai_v1_key", key: null },
   ]);
 });
 

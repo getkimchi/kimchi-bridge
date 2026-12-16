@@ -66,10 +66,15 @@ import {
 } from "./desktop-oauth-setup.ts";
 import {
   buildCodexCatalog,
+  CHATGPT_FEED_PROVIDER,
   chatgptFeedModelUsable,
+  CODEX_ORDINARY_ROUTE,
+  CODEX_SUBSCRIPTION_ROUTE,
   codexCatalogPath,
   CodexInstallation,
   hasUsableChatGPTLogin,
+  UNSUPPORTED_SUBSCRIPTION_MODEL,
+  type CodexRoute,
 } from "./codex.ts";
 
 const DEFAULT_PORT = 8766;
@@ -89,6 +94,9 @@ export interface GatewayState {
   region?: string;
   organizationId?: string;
   desktopSubscription?: DesktopSubscription;
+  /** The feed's subscription-routable slugs at the last enable: the proxy classifies routes from
+   * this, harness-independently, because each harness's own catalogue is gated by its own login. */
+  subscriptionModels?: string[];
   /** Targeted Desktop setup preserves CLI settings on daemon startup. "none" also skips CLI rollback. */
   cliSetup?: "none" | "preserve";
   /** Pre-existing CLI values `enable` overwrote, so `disable` can restore them. */
@@ -1393,6 +1401,26 @@ function anthropicModelsResponse(url: URL): Response | undefined {
   });
 }
 
+/**
+ * Whether a model rides the ChatGPT subscription route is a fact about the feed, not about the
+ * harness presenting it: this proxy serves every harness, and each harness's own catalogue is
+ * gated by its own login — the Codex catalogue drops chatgpt rows when the Codex CLI has no
+ * login, and an OMP request for one of them must still carry its login. The last enable persists
+ * the feed's subscription-routable slugs; an older state without them keeps the Codex
+ * catalogue's answer.
+ */
+function proxyRouteFor(model: unknown): CodexRoute {
+  if (typeof model !== "string" || !model) return CODEX_ORDINARY_ROUTE;
+  try {
+    const persisted = loadGatewayState().subscriptionModels;
+    if (persisted)
+      return persisted.includes(model) ? CODEX_SUBSCRIPTION_ROUTE : CODEX_ORDINARY_ROUTE;
+  } catch {
+    /* an unreadable state falls back to the catalogue below */
+  }
+  return new CodexInstallation().routeFor(model);
+}
+
 export async function proxyRequest(
   request: Request,
   llmBase: string,
@@ -1411,7 +1439,7 @@ export async function proxyRequest(
         request,
         pathname: url.pathname,
         model: requestModel(json),
-        routeFor: (model) => new CodexInstallation().routeFor(model),
+        routeFor: proxyRouteFor,
         credential,
         signIn,
       });
@@ -1998,6 +2026,14 @@ export async function enable(
     port,
     cliSetup: undefined,
     desktopSubscription: desktop?.subscription ?? previousState.desktopSubscription,
+    // The feed's subscription-routable slugs: the proxy's route classification, independent of
+    // any harness's login state.
+    subscriptionModels: models
+      .filter(
+        (model) =>
+          model.provider === CHATGPT_FEED_PROVIDER && model.slug !== UNSUPPORTED_SUBSCRIPTION_MODEL,
+      )
+      .map((model) => model.slug),
     // What this enable left in the settings, so a later one replaces only its own choice.
     wrote: {
       ...previousState.wrote,
@@ -2080,6 +2116,7 @@ export async function disable(
     previous: undefined,
     wrote: undefined,
     desktopSubscription: undefined,
+    subscriptionModels: undefined,
   });
   if (state.desktopSubscription)
     await store.remove(state.desktopSubscription.credentialId).catch(() => {
