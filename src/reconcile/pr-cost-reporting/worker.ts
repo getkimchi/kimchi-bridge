@@ -163,7 +163,7 @@ async function reportingDelivery<T>(
   assertLease: () => void,
   deadline: number,
   deliver: (signal: AbortSignal, check: () => void) => Promise<T>,
-): Promise<T> {
+): Promise<T | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
   timer.unref();
@@ -204,6 +204,9 @@ async function reportingDelivery<T>(
   } catch {}
   try {
     return await deliver(combined, check);
+  } catch (error) {
+    if (combined.aborted) return undefined;
+    throw error;
   } finally {
     controller.abort();
     poller?.stop();
@@ -480,7 +483,7 @@ export function deliverSnapshots(
         hostPorts().metric({ kind: "delivery", outcome: "success" });
       } catch {
         hostPorts().metric({ kind: "delivery", outcome: combined.aborted ? "canceled" : "failed" });
-        if (signal.aborted) return;
+        if (combined.aborted) return;
         try {
           assertOwnership();
         } catch {
@@ -682,7 +685,11 @@ export function deliverEvents(
         retry: { maxRetries: 0 },
       });
     } catch {}
-    // Cancellation, an opt-out and changed credentials end the pass; a failed verification backs off below.
+    if (combined.aborted) {
+      hostPorts().metric({ kind: "delivery", outcome: "canceled" });
+      return;
+    }
+    // Changed credentials end the pass; a failed verification backs off below.
     assertCurrent();
     const account = verified && { apiUrl, ...verified };
     if (!account || !isWorkAccount(account)) {
@@ -698,6 +705,7 @@ export function deliverEvents(
     const own = due.filter((status) => sameStoredWorkAccount(status.accountKey, account));
     if (!own.length) return;
     for (const { accountKey: accountId } of own) {
+      if (combined.aborted) return;
       check();
       for (;;) {
         let batch: OutboxBatch | undefined;
@@ -779,7 +787,7 @@ export function deliverEvents(
             kind: "delivery",
             outcome: combined.aborted ? "canceled" : "failed",
           });
-          if (signal.aborted) return;
+          if (combined.aborted) return;
           try {
             assertOwnership();
           } catch {
