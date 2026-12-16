@@ -11,7 +11,7 @@ action=${1:-install}
 client=${2:-both}
 requested=${3:-}
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-case "$action" in install|update|uninstall|status) ;; *) fail 'Usage: install.sh install|update|uninstall|status claude|codex|both [vVERSION]' ;; esac
+case "$action" in install|update|uninstall|status|install-code) ;; *) fail 'Usage: install.sh install|update|uninstall|status claude|codex|both [vVERSION]' ;; esac
 case "$client" in claude|codex|both) ;; *) fail 'Choose claude, codex or both.' ;; esac
 case "$prefix:$bin_dir" in /*:/*) ;; *) fail 'Install and binary directories must be absolute.' ;; esac
 # Releases are vMAJOR.MINOR.PATCH with an optional -rc.N suffix.
@@ -23,8 +23,10 @@ valid_version() {
   case "$rc" in ""|*[!0123456789]*) return 1 ;; esac
 }
 clients=()
-[[ "$client" == codex ]] || clients+=(claude)
-[[ "$client" == claude ]] || clients+=(codex)
+if [[ "$action" != install-code ]]; then
+  [[ "$client" == codex ]] || clients+=(claude)
+  [[ "$client" == claude ]] || clients+=(codex)
+fi
 
 if [[ "$action" == status ]]; then
   for cli in "${clients[@]}"; do
@@ -34,11 +36,13 @@ if [[ "$action" == status ]]; then
   [[ ! -x "$bin_dir/kimchi-bridge" ]] || "$bin_dir/kimchi-bridge" status
   exit 0
 fi
-for cli in "${clients[@]}"; do
-  # Uninstalling skips a client the plugins were never added to.
-  [[ "$action" == uninstall && ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
-  command -v "$cli" >/dev/null || fail "Install official $cli first."
-done
+if [[ "$action" != install-code ]]; then
+  for cli in "${clients[@]}"; do
+    # Uninstalling skips a client the plugins were never added to.
+    [[ "$action" == uninstall && ! -f "$prefix/installed/$cli" && ! -f "$prefix/installed/$cli.cleanup" ]] && continue
+    command -v "$cli" >/dev/null || fail "Install official $cli first."
+  done
+fi
 mkdir -p "$prefix/installed" "$bin_dir"
 if [[ "$action" != uninstall && ( -e "$bin_dir/kimchi-bridge" || -L "$bin_dir/kimchi-bridge" ) ]]; then
   existing=$(readlink "$bin_dir/kimchi-bridge") || fail 'Refusing to replace an unmanaged kimchi-bridge binary.'
@@ -164,6 +168,12 @@ if [[ -z "$standalone" ]]; then
 elif [[ ! -e "$bin_dir/kimchi-bridge" ]]; then
   ln -s "$prefix/bin/kimchi-bridge" "$bin_dir/.kimchi-bridge.new.$$"
   mv -f -- "$bin_dir/.kimchi-bridge.new.$$" "$bin_dir/kimchi-bridge"
+fi
+# Desktop setup needs the bridge executable and service, but no plugin registration or activation.
+if [[ "$action" == install-code ]]; then
+  cp "$target/bootstrap.sh" "$prefix/install.sh" || fail 'Package missing bootstrap.sh: reinstall the plugins.'
+  chmod 700 "$prefix/install.sh"
+  exit 0
 fi
 registered=
 for cli in "${clients[@]}"; do

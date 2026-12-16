@@ -8,6 +8,7 @@ const CODEX_PROVIDER = "kimchi";
 const CODEX_PROVIDER_NAME = "Kimchi Gateway";
 const CHATGPT_FEED_PROVIDER = "chatgpt";
 const UNSUPPORTED_SUBSCRIPTION_MODEL = "gpt-5.3-codex";
+const VIRTUAL_AUTO_MODEL = "auto";
 
 export type CodexRoute = "kimchi-dev" | "kimchi-dev/openai-codex";
 export const CODEX_ORDINARY_ROUTE: CodexRoute = "kimchi-dev";
@@ -336,9 +337,16 @@ export function buildCodexCatalog(
 ): CodexCatalog {
   const selected = new Map<string, { model: GatewayModel; route: CodexRoute }>();
   for (const model of models) {
-    const subscription = model.provider === CHATGPT_FEED_PROVIDER;
-    if (subscription && (!subscriptionAvailable || model.slug === UNSUPPORTED_SUBSCRIPTION_MODEL))
+    const feedSubscription = model.provider === CHATGPT_FEED_PROVIDER;
+    if (
+      feedSubscription &&
+      (!subscriptionAvailable || model.slug === UNSUPPORTED_SUBSCRIPTION_MODEL)
+    )
       continue;
+    // Virtual auto resolves per request across the account's eligible models, so it must carry the
+    // ChatGPT login and organization through the subscription route whenever a login exists.
+    const subscription =
+      feedSubscription || (model.slug === VIRTUAL_AUTO_MODEL && subscriptionAvailable);
     const route = subscription ? CODEX_SUBSCRIPTION_ROUTE : CODEX_ORDINARY_ROUTE;
     const existing = selected.get(model.slug);
     if (existing?.route === CODEX_SUBSCRIPTION_ROUTE || (existing && !subscription)) continue;
