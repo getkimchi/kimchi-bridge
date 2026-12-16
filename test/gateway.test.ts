@@ -283,6 +283,10 @@ test("enable lists the gateway's models in OMP without disturbing other provider
   ]);
   expect(loadGatewayState().previous?.omp).toBeDefined();
   expect(messages.some((message) => message.includes("gateway models"))).toBe(true);
+  // Both harnesses hold a login here, so the Codex catalogue also carries the chatgpt rows.
+  expect(JSON.parse(readFileSync(codexCatalogPath(), "utf8")).routes["gpt-6.2-sol"]).toBe(
+    "kimchi-dev/openai-codex",
+  );
 
   await disable();
   const restored = parseYaml(readFileSync(path, "utf8"));
@@ -2048,6 +2052,61 @@ test("the proxy classifies subscription routes from the persisted feed, not the 
     { authorization: "Bearer header.payload.signature", key: "castai_v1_key" },
     { authorization: "Bearer castai_v1_key", key: null },
   ]);
+});
+
+test("the proxy's credential matrix across both harnesses' requests", async () => {
+  kimchiKey("castai_v1_key");
+  saveGatewayState({ subscriptionModels: ["gpt-6.2-sol"] });
+  const forwarded: Array<{ authorization: string | null; key: string | null }> = [];
+  const upstream = server(async (request) => {
+    await request.text();
+    forwarded.push({
+      authorization: request.headers.get("authorization"),
+      key: request.headers.get("x-api-key"),
+    });
+    return Response.json({ ok: true });
+  });
+  // One pool, one rule: auto and the chatgpt-provider row carry the presenting harness's
+  // ChatGPT login beside the Kimchi key; the ordinary row carries the key alone; a
+  // subscription row without a presented login is refused with setup guidance. The harness
+  // only decides which Responses path it posts to — the credential plan is the same fact
+  // about the model either way.
+  const dual = { authorization: "Bearer header.payload.signature", key: "castai_v1_key" };
+  const keyOnly = { authorization: "Bearer castai_v1_key", key: null };
+  const cells: Array<{
+    model: string;
+    login: boolean;
+    want: { authorization: string | null; key: string | null } | "refused";
+  }> = [
+    { model: "auto", login: true, want: dual },
+    { model: "auto", login: false, want: keyOnly },
+    { model: "gpt-6.2-sol", login: true, want: dual },
+    { model: "gpt-6.2-sol", login: false, want: "refused" },
+    { model: "minimax-m3", login: true, want: keyOnly },
+    { model: "minimax-m3", login: false, want: keyOnly },
+  ];
+  for (const path of ["/openai/v1/responses", "/openai/v1/codex/responses"]) {
+    for (const cell of cells) {
+      const before = forwarded.length;
+      const response = await proxyRequest(
+        new Request(`http://127.0.0.1:8766${path}`, {
+          method: "POST",
+          headers: {
+            authorization: cell.login ? "Bearer header.payload.signature" : "Bearer kimchi-gateway",
+          },
+          body: JSON.stringify({ model: cell.model, input: "hi" }),
+        }),
+        upstream,
+      );
+      if (cell.want === "refused") {
+        expect(response.status).toBe(401);
+        expect(forwarded.length).toBe(before);
+      } else {
+        expect(response.status).toBe(200);
+        expect(forwarded.slice(-1)[0]).toEqual(cell.want);
+      }
+    }
+  }
 });
 
 test("proxyRequest refuses subscription routes without both usable credentials", async () => {
