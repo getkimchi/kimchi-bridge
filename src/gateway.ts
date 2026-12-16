@@ -540,6 +540,7 @@ export interface GatewayModel {
   deprecated_at?: string;
   serving_action?: string;
   provider?: string;
+  provider_name?: string;
   reasoning?: boolean;
   input_modalities?: string[];
   is_serverless?: boolean;
@@ -1761,7 +1762,6 @@ function desktopSubscriptionRoute(store: DesktopTokenStore) {
     return desktopOAuthHandler(
       {
         localKey: config.localKey,
-        forwardFallbackHeader: Boolean(plan),
         kimchiAuth: plan
           ? async () => {
               const current = await sharedKimchiAuth().catch(() => undefined);
@@ -1816,15 +1816,16 @@ async function sharedClaudeRoute(
           routing,
         );
       }
-      provider = routing.provider;
-      const payload: Record<string, unknown> = {
-        ...(inspected.json as Record<string, unknown>),
-        provider: { allow_fallbacks: false },
-      };
-      for (const field of ["models", "fallbacks", "extra_headers"]) delete payload[field];
+      const fallbackRequested =
+        url.pathname === ANTHROPIC_MESSAGES_PATH &&
+        Boolean(headers.get("x-fallback-models")?.trim());
+      if (!fallbackRequested) provider = routing.provider;
+      const payload = { ...(inspected.json as Record<string, unknown>) };
+      for (const field of ["models", "fallbacks", "extra_headers", "provider"])
+        delete payload[field];
+      if (!fallbackRequested) payload.provider = { allow_fallbacks: false };
       body = JSON.stringify(payload);
       headers.delete("content-encoding");
-      headers.delete("x-fallback-models");
       headers.set("x-routing-enabled", "false");
     } else if (
       typeof model === "string" &&
@@ -2233,7 +2234,7 @@ interface SharedClaudeSetup {
   store?: DesktopTokenStore;
   acquire?: () => Promise<string>;
   chooseMode?: (current?: ClaudeMode) => Promise<ClaudeMode>;
-  chooseProvider?: () => Promise<string>;
+  chooseProvider?: (providers: readonly string[], mode: ClaudeMode) => Promise<string | undefined>;
   verify?: (mode: ClaudeMode) => Promise<boolean>;
 }
 
@@ -2305,6 +2306,36 @@ function combinedClaudeModels(
     })),
     ...catalog.filter(({ slug }) => !isClaudeModel(slug)),
   ];
+}
+
+async function discoverClaudeProvider(
+  models: readonly GatewayModel[],
+  mode: ClaudeMode,
+  choose?: SharedClaudeSetup["chooseProvider"],
+): Promise<string | undefined> {
+  const hidden = hiddenModelSlugs(models);
+  const providers = [
+    ...new Set(
+      models.flatMap(({ provider, provider_name, slug }) =>
+        provider === "anthropic" &&
+        typeof provider_name === "string" &&
+        provider_name.trim() &&
+        isClaudeModel(slug) &&
+        !hidden.has(slug)
+          ? [provider_name]
+          : [],
+      ),
+    ),
+  ].sort();
+  if (providers.length <= 1) return providers[0];
+  if (!choose)
+    throw new Error(
+      "Multiple Anthropic providers are available. Run interactive setup or use --provider NAME.",
+    );
+  const selected = await choose(providers, mode);
+  if (!selected || !providers.includes(selected))
+    throw new Error("Choose an Anthropic provider from the list.");
+  return selected;
 }
 
 export async function setupSharedClaude(
@@ -2384,16 +2415,15 @@ export async function setupSharedClaude(
     if (mode === "plan") {
       if (kimchi.auth.kind === "api-key" && !isKimchiKey(kimchi.auth.key))
         throw new Error("Claude plan setup requires a saved Kimchi API key or Kimchi SSO sign-in.");
-      if (bindingChanged && !setup.renew && !setup.provider && !setup.chooseProvider)
-        throw new Error(
-          "The Kimchi account or gateway changed. Choose a provider and reauthorize the Claude plan.",
-        );
-      const provider = (
-        setup.provider ??
+      const provider =
+        setup.provider?.trim() ??
         (bindingChanged && !setup.renew ? undefined : plan?.provider) ??
-        (legacy && !legacyTargetChanged ? DESKTOP_OAUTH_PROVIDER : await setup.chooseProvider?.())
-      )?.trim();
-      if (!provider) throw new Error("Choose a Claude subscription provider with --provider NAME.");
+        (legacy && !legacyTargetChanged ? DESKTOP_OAUTH_PROVIDER : undefined) ??
+        (await discoverClaudeProvider(usageModels, mode, setup.chooseProvider));
+      if (!provider)
+        throw new Error(
+          "No Anthropic provider with active Claude models was found for plan setup.",
+        );
       const reusable = plan
         ? !bindingChanged && provider === plan.provider
         : !legacyTargetChanged &&
@@ -2475,7 +2505,15 @@ export async function setupSharedClaude(
       };
     } else {
       const provider =
-        setup.provider?.trim() ?? (current?.mode === mode ? current.provider : undefined);
+        setup.provider?.trim() ??
+        (current?.mode === mode &&
+        current.upstream === upstream &&
+        current.kimchiIdentity === kimchi.identity
+          ? current.provider
+          : undefined) ??
+        (setup.desktopOnly && current?.clients.code
+          ? undefined
+          : await discoverClaudeProvider(usageModels, mode, setup.chooseProvider));
       if (provider) {
         const models = await fetchDesktopOAuthModels(kimchi.auth, upstream, false, provider);
         claudeModels = combinedClaudeModels(models, usageModels);

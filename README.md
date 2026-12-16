@@ -76,8 +76,13 @@ Kimchi sign-in and one local gateway. Choose **usage-based** for regular Kimchi
 routing, or **plan** on macOS to authorize a Claude account and workspace. In
 usage-based mode, `--provider` selects an Anthropic provider whose API key is
 already configured in Kimchi. Both modes accept a saved Kimchi API key or Kimchi
-SSO sign-in. On a fresh noninteractive install, setup defaults to usage-based.
-Subsequent runs reuse the saved mode unless you choose a different one.
+SSO sign-in. Setup selects the Anthropic provider when the catalog exposes one
+with active Claude models. When there are several, interactive setup shows a
+numbered list. Use `--provider` to override the choice or to configure an
+ambiguous catalog noninteractively. The catalog lists models by provider but
+cannot confirm whether a provider has a stored API key. A fresh noninteractive
+install defaults to usage-based. Subsequent runs reuse the saved mode unless you
+choose a different one.
 
 ```sh
 kimchi bridge setup --mode usage-based
@@ -103,8 +108,8 @@ belongs to the same Kimchi sign-in and subscription provider.
 To opt in to usage-based fallback for Claude Code, add
 `X-Fallback-Models: YOUR_FALLBACK_MODEL` to `env.ANTHROPIC_CUSTOM_HEADERS` in
 `~/.claude/settings.json`. Separate it from any existing headers with a newline
-(`\n` in JSON). For shared plan requests carrying this header, the gateway selects
-providers for the requested model and fallback chain. The requested model is
+(`\n` in JSON). For Claude Messages requests carrying this header, the Bridge forwards it as
+sent and the gateway selects providers for the requested model and fallback chain. The requested model is
 first in the chain, and the fallback may incur Kimchi usage-based charges.
 
 Desktop-only setup updates the Desktop profile and leaves the CLI settings

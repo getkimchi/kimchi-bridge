@@ -2762,7 +2762,7 @@ test("shared Claude plan forwards a caller's fallback chain without limiting it 
   expect(optedIn.headers.get("authorization")).toBe("Bearer sk-ant-oat01-shared-fixture");
   expect(optedIn.headers.get("x-api-key")).toBe(key);
   expect(optedIn.body).toEqual({ model: sharedModels[0].id });
-  expect(defaultPlan.headers.has("x-fallback-models")).toBe(false);
+  expect(defaultPlan.headers.get("x-fallback-models")).toBe("");
   expect(defaultPlan.headers.get("x-provider-name")).toBe("fixture-plan");
   expect(defaultPlan.body).toEqual({
     model: sharedModels[0].id,
@@ -2798,6 +2798,42 @@ test("shared noninteractive setup defaults to usage based and enrolls both Claud
   await enable({ apiUrl: "https://app.kimchi.dev/api", token: "castai_v1_shared-usage" });
   expect(claudeEnv().ANTHROPIC_AUTH_TOKEN).toBe(routing.localKey);
   expect(desktopEntry().inferenceGatewayApiKey).toBe(routing.localKey);
+});
+
+test("shared setup offers discovered providers rather than guessing between them", async () => {
+  kimchiKey("castai_v1_shared-usage");
+  desktopInstalled();
+  const provider = "provider-b";
+  process.env.KIMCHI_BASE_URL = server((request) => {
+    if (new URL(request.url).pathname === "/v1/models/metadata") {
+      return Response.json({
+        models: [
+          ...[provider, "provider-a"].map((provider_name) => ({
+            ...sonnet[0],
+            provider: "anthropic",
+            provider_name,
+          })),
+          ...models,
+        ],
+      });
+    }
+    expect(request.headers.get("x-provider-name")).toBe(provider);
+    return Response.json({
+      data: [{ id: sonnet[0].slug, provider: "anthropic", provider_name: provider }],
+    });
+  });
+  await expect(setupSharedClaude({ mode: "usage-based" })).rejects.toThrow(
+    "Multiple Anthropic providers",
+  );
+  await setupSharedClaude({
+    mode: "usage-based",
+    chooseProvider: async (providers, mode) => {
+      expect(providers).toEqual(["provider-a", provider]);
+      expect(mode).toBe("usage-based");
+      return provider;
+    },
+  });
+  expect(loadGatewayState().claudeRouting?.provider).toBe(provider);
 });
 
 test("Desktop picker aliases use real usage-based models over the shared Anthropic route", async () => {
@@ -2923,7 +2959,7 @@ test.each([
       if (path === "/v1/models/metadata")
         return Response.json({
           models: [
-            ...sonnet,
+            { ...sonnet[0], provider: "anthropic", provider_name: provider },
             { ...sonnet[0], slug: "claude-unavailable" },
             ...[custom, "auto"].map((slug) => ({ ...models[0], slug, display_name: slug })),
             { ...models[0], deprecated_at: "2026-11-17T14:00:00Z" },
@@ -2947,7 +2983,7 @@ test.each([
       save: async () => {},
       remove: async () => {},
     };
-    await setupSharedClaude({ mode, provider, store, acquire: async () => token });
+    await setupSharedClaude({ mode, store, acquire: async () => token });
     const routing = loadGatewayState().claudeRouting!;
     expect(pickerInSettings()?.options?.map(({ model }) => model)).toEqual([
       claude,
@@ -2982,6 +3018,17 @@ test.each([
         expect(response.status).toBe(200);
         expect(await response.text()).toContain("event: message_stop");
       }
+      const fallback = await fetch(`${url}/anthropic/v1/messages`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${routing.localKey}`,
+          "x-fallback-models": "glm-5.3,  mini-max",
+          "x-provider-name": "caller-override",
+        },
+        body: JSON.stringify({ model: claude, stream: true }),
+      });
+      expect(fallback.status).toBe(200);
+      await fallback.text();
       const excluded = await fetch(`${url}/anthropic/v1/messages`, {
         method: "POST",
         headers: { authorization: `Bearer ${routing.localKey}` },
@@ -2990,6 +3037,10 @@ test.each([
       expect(excluded.status).toBe(404);
       await excluded.body?.cancel();
     });
+    const fallbackAttempt = calls.pop()!;
+    expect(fallbackAttempt.headers.get("x-fallback-models")).toBe("glm-5.3,  mini-max");
+    expect(fallbackAttempt.headers.has("x-provider-name")).toBe(false);
+    expect(fallbackAttempt.body.provider).toBeUndefined();
     expect(calls.map(({ model }) => model)).toEqual([claude, claude, custom, custom, "auto"]);
     for (const { model, headers } of calls) {
       const usesPlan = mode === "plan" && model === claude;

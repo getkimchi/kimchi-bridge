@@ -41,6 +41,7 @@ const FORWARDED_HEADERS = [
   "anthropic-version",
   "user-agent",
   "x-claude-code-session-id",
+  "x-fallback-models",
 ];
 
 function failure(status: number, type: string, message: string): Response {
@@ -140,7 +141,6 @@ export function desktopOAuthHandler(
     localKey: string;
     subscriptionToken: string | (() => Promise<string | undefined>);
     kimchiAuth: () => Promise<DesktopGatewayAuth | undefined>;
-    forwardFallbackHeader?: boolean;
   },
   models: readonly DesktopOAuthModel[],
   upstream = DESKTOP_OAUTH_UPSTREAM,
@@ -183,10 +183,7 @@ export function desktopOAuthHandler(
     const model = requestModel(json);
     if (typeof model !== "string" || !modelsById.has(model))
       return failure(400, "invalid_request_error", `Model is unavailable through ${provider}.`);
-    const fallbackModels =
-      credentials.forwardFallbackHeader && path === MESSAGES
-        ? request.headers.get("x-fallback-models")?.trim()
-        : undefined;
+    const fallbackModels = path === MESSAGES && request.headers.get("x-fallback-models")?.trim();
     const body: Record<string, unknown> = { ...(json as Record<string, unknown>) };
     // The request header is the only way to opt in to gateway-managed fallback.
     for (const field of ["models", "fallbacks", "extra_headers", "tags", "provider"])
@@ -195,7 +192,7 @@ export function desktopOAuthHandler(
     const headers = new Headers({ "content-type": "application/json" });
     for (const name of FORWARDED_HEADERS) {
       const value = request.headers.get(name);
-      if (value) headers.set(name, value);
+      if (value !== null) headers.set(name, value);
     }
 
     try {
@@ -220,9 +217,7 @@ export function desktopOAuthHandler(
         Authorization: `Bearer ${token}`,
         ...desktopGatewayHeaders(auth, true),
         // A provider name filters every entry in the gateway's model chain.
-        ...(fallbackModels
-          ? { "X-Fallback-Models": fallbackModels }
-          : { "X-Provider-Name": provider }),
+        ...(fallbackModels ? {} : { "X-Provider-Name": provider }),
         "X-Routing-Enabled": "false",
       });
       onRequest?.(response.status, response.headers.get("request-id"));
