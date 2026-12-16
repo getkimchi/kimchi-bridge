@@ -7,7 +7,7 @@ import {
   restoreClaudeDesktopConfig,
   writeClaudeDesktopConfig,
 } from "./gateway.ts";
-import { kimchiSignIn } from "./kimchi.ts";
+import { baseUrl, kimchiSignIn } from "./kimchi.ts";
 import { lockSync } from "./platform.ts";
 import { inspectRequest, requestModel } from "./request-body.ts";
 import { stateRoot } from "./settings.ts";
@@ -16,6 +16,7 @@ export const DESKTOP_OAUTH_PROVIDER = "teams-test";
 const PROVIDER = DESKTOP_OAUTH_PROVIDER;
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 const MESSAGES = "/anthropic/v1/messages";
+const COUNT_TOKENS = `${MESSAGES}/count_tokens`;
 const MODELS = "/anthropic/v1/models";
 export const DESKTOP_OAUTH_UPSTREAM = "https://llm.kimchi.dev";
 export const DESKTOP_OAUTH_PATH = "/desktop-subscription";
@@ -78,15 +79,33 @@ export function setupTokens(output: string): Set<string> {
   return found;
 }
 
+export type DesktopGatewayAuth =
+  | { kind: "api-key"; key: string }
+  | { kind: "sso"; bearer: string; organizationId: string };
+
+function desktopGatewayHeaders(
+  auth: DesktopGatewayAuth,
+  withClaudeToken = false,
+): Record<string, string> {
+  if (auth.kind === "api-key") return { "X-API-Key": auth.key };
+  return {
+    [withClaudeToken ? "X-Kimchi-Authorization" : "Authorization"]: `Bearer ${auth.bearer}`,
+    "X-Kimchi-Organization-Id": auth.organizationId,
+  };
+}
+
 export async function fetchDesktopOAuthModels(
-  kimchiKey: string,
+  auth: DesktopGatewayAuth,
   upstream = DESKTOP_OAUTH_UPSTREAM,
   allowEmpty = false,
+  provider = PROVIDER,
 ): Promise<DesktopOAuthModel[]> {
-  if (!isKimchiKey(kimchiKey))
-    throw new Error("Desktop subscription mode requires a saved Kimchi API key.");
-  const response = await fetch(new URL("/v1/models", upstream), {
-    headers: { Accept: "application/json", "X-API-Key": kimchiKey, "X-Provider-Name": PROVIDER },
+  const response = await fetch(`${baseUrl(upstream)}/v1/models`, {
+    headers: {
+      ...desktopGatewayHeaders(auth),
+      Accept: "application/json",
+      "X-Provider-Name": provider,
+    },
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
   });
@@ -96,7 +115,7 @@ export async function fetchDesktopOAuthModels(
   const models = new Map<string, DesktopOAuthModel>();
   for (const row of catalog.data) {
     if (
-      row?.provider_name !== PROVIDER ||
+      row?.provider_name !== provider ||
       row.provider !== "anthropic" ||
       typeof row.id !== "string" ||
       !isClaudeModel(row.id) ||
@@ -110,7 +129,7 @@ export async function fetchDesktopOAuthModels(
     });
   }
   if (models.size === 0 && !allowEmpty)
-    throw new Error(`No Claude models were returned for ${PROVIDER}.`);
+    throw new Error(`No Claude models were returned for ${provider}.`);
   return [...models.values()].sort(
     (left, right) => Number(right.id === DEFAULT_MODEL) - Number(left.id === DEFAULT_MODEL),
   );
@@ -120,11 +139,13 @@ export function desktopOAuthHandler(
   credentials: {
     localKey: string;
     subscriptionToken: string | (() => Promise<string | undefined>);
-    kimchiKey: string;
+    kimchiAuth: () => Promise<DesktopGatewayAuth | undefined>;
+    forwardFallbackHeader?: boolean;
   },
   models: readonly DesktopOAuthModel[],
   upstream = DESKTOP_OAUTH_UPSTREAM,
   onRequest?: (status: number, id: string | null) => void,
+  provider = PROVIDER,
 ): (request: Request) => Promise<Response> {
   const expected = Buffer.from(`Bearer ${credentials.localKey}`);
   const modelsById = new Map(models.map((model) => [model.id, model]));
@@ -153,21 +174,24 @@ export function desktopOAuthHandler(
       );
       return match
         ? Response.json(match)
-        : failure(404, "not_found_error", `Model is unavailable through ${PROVIDER}.`);
+        : failure(404, "not_found_error", `Model is unavailable through ${provider}.`);
     }
-    if (request.method !== "POST" || path !== MESSAGES)
+    if (request.method !== "POST" || (path !== MESSAGES && path !== COUNT_TOKENS))
       return failure(404, "not_found_error", "Endpoint unavailable in Desktop subscription mode.");
 
     const { json } = await inspectRequest(request, true);
     const model = requestModel(json);
     if (typeof model !== "string" || !modelsById.has(model))
-      return failure(400, "invalid_request_error", `Model is unavailable through ${PROVIDER}.`);
-    const body: Record<string, unknown> = {
-      ...(json as Record<string, unknown>),
-      provider: { allow_fallbacks: false },
-    };
-    // Strip model-chain and header overrides before adding the fixed provider policy.
-    for (const field of ["models", "fallbacks", "extra_headers", "tags"]) delete body[field];
+      return failure(400, "invalid_request_error", `Model is unavailable through ${provider}.`);
+    const fallbackModels =
+      credentials.forwardFallbackHeader && path === MESSAGES
+        ? request.headers.get("x-fallback-models")?.trim()
+        : undefined;
+    const body: Record<string, unknown> = { ...(json as Record<string, unknown>) };
+    // The request header is the only way to opt in to gateway-managed fallback.
+    for (const field of ["models", "fallbacks", "extra_headers", "tags", "provider"])
+      delete body[field];
+    if (!fallbackModels) body.provider = { allow_fallbacks: false };
     const headers = new Headers({ "content-type": "application/json" });
     for (const name of FORWARDED_HEADERS) {
       const value = request.headers.get(name);
@@ -179,13 +203,14 @@ export function desktopOAuthHandler(
         typeof credentials.subscriptionToken === "string"
           ? credentials.subscriptionToken
           : await credentials.subscriptionToken();
-      if (!token || !isSetupToken(token) || !isKimchiKey(credentials.kimchiKey))
+      const auth = await credentials.kimchiAuth();
+      if (!token || !isSetupToken(token) || !auth)
         return failure(
           401,
           "authentication_error",
           "Desktop subscription unavailable. Run kimchi bridge setup claude-desktop.",
         );
-      const outbound = new Request(`${url.origin}${MESSAGES}?beta=true`, {
+      const outbound = new Request(`${url.origin}${path}?beta=true`, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -193,17 +218,23 @@ export function desktopOAuthHandler(
       });
       const response = await proxyRequest(outbound, upstream, {
         Authorization: `Bearer ${token}`,
-        "X-API-Key": credentials.kimchiKey,
-        "X-Provider-Name": PROVIDER,
+        ...desktopGatewayHeaders(auth, true),
+        // A provider name filters every entry in the gateway's model chain.
+        ...(fallbackModels
+          ? { "X-Fallback-Models": fallbackModels }
+          : { "X-Provider-Name": provider }),
         "X-Routing-Enabled": "false",
       });
       onRequest?.(response.status, response.headers.get("request-id"));
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel();
+        const rejection = fallbackModels
+          ? "The gateway rejected the request."
+          : `${provider} rejected the request. No fallback was attempted.`;
         return failure(
           response.status,
           "authentication_error",
-          "teams-test rejected the request. No fallback was attempted. To replace the token, run kimchi bridge setup claude-desktop --reauthorize.",
+          `${rejection} To replace the token, run kimchi bridge setup claude-desktop --reauthorize.`,
         );
       }
       if (response.status >= 300 && response.status < 400) {
@@ -230,9 +261,12 @@ export async function runDesktopOAuth(
   const signIn = kimchiSignIn();
   const localKey = randomBytes(32).toString("base64url");
   const kimchiKey = signIn.token ?? "";
-  const models = await fetchDesktopOAuthModels(kimchiKey);
+  if (!isKimchiKey(kimchiKey))
+    throw new Error("The foreground Desktop test requires a saved Kimchi API key.");
+  const auth = { kind: "api-key", key: kimchiKey } as const;
+  const models = await fetchDesktopOAuthModels(auth);
   const fetch = desktopOAuthHandler(
-    { localKey, subscriptionToken: token, kimchiKey },
+    { localKey, subscriptionToken: token, kimchiAuth: async () => auth },
     models,
     DESKTOP_OAUTH_UPSTREAM,
     (status, id) => log(`Desktop ${PROVIDER}: HTTP ${status}${id ? `, request ${id}` : ""}`),

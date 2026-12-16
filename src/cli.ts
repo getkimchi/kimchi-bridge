@@ -326,32 +326,103 @@ export async function run(
       output("Gateway proxy stopped.\n");
       return;
     }
-    if (verb === "enable" || verb === "setup-claude-desktop") {
+    if (verb === "setup" || verb === "setup-claude-desktop" || verb === "enable") {
       const desktopOnly = verb === "setup-claude-desktop";
-      if (
-        desktopOnly &&
-        (args.length > 3 || (args[2] !== undefined && args[2] !== "--reauthorize"))
-      )
-        throw new Error("usage: kimchi-bridge gateway setup-claude-desktop [--reauthorize]");
-      if (!desktopOnly && args.length !== 2) throw new Error("usage: kimchi-bridge gateway enable");
-      if (desktopOnly && process.platform !== "darwin")
-        throw new Error("Claude Desktop subscription setup requires macOS.");
-      const desktop =
-        process.platform === "darwin" ? await import("./desktop-oauth-setup.ts") : undefined;
-      const setup = desktop && {
-        renew: desktopOnly && args[2] === "--reauthorize",
-        store: desktop.desktopTokenStore,
-        acquire: () => {
+      if (verb === "enable" && args.length !== 2)
+        throw new Error("usage: kimchi-bridge gateway enable");
+      const { parseArgs } = await import("node:util");
+      const { values } = parseArgs({
+        args: args.slice(2),
+        options: {
+          mode: { type: "string" },
+          provider: { type: "string" },
+          reauthorize: { type: "boolean" },
+        },
+      });
+      const { mode, provider, reauthorize } = values;
+      if (mode !== undefined && mode !== "plan" && mode !== "usage-based")
+        throw new Error("Choose --mode plan or --mode usage-based.");
+      if (reauthorize && !desktopOnly)
+        throw new Error("--reauthorize requires Desktop-only setup.");
+      const onMac = process.platform === "darwin";
+      if ((desktopOnly || mode === "plan") && !onMac)
+        throw new Error("Claude Desktop and Claude plan setup require macOS.");
+      const desktop = onMac ? await import("./desktop-oauth-setup.ts") : undefined;
+      const acquire =
+        desktop &&
+        (() => {
           const claude = Bun.which("claude");
           if (!claude || !process.stdin.isTTY)
             throw new Error(
               "Open a terminal with Claude Code installed, then rerun Kimchi Bridge setup.",
             );
           return desktop.acquireDesktopToken(claude, message);
+        });
+      if (verb === "enable" && !gateway.loadGatewayState().claudeRouting) {
+        await gateway.enable(
+          signIn(),
+          message,
+          undefined,
+          desktop &&
+            acquire && {
+              renew: false,
+              store: desktop.desktopTokenStore,
+              acquire,
+            },
+        );
+        return;
+      }
+      if (verb === "enable") {
+        await gateway.ensure();
+        return;
+      }
+      const ask =
+        process.stdin.isTTY && process.stdout.isTTY
+          ? async (prompt: string) => {
+              const { createInterface } = await import("node:readline/promises");
+              const terminal = createInterface({ input: process.stdin, output: process.stdout });
+              try {
+                return (await terminal.question(prompt)).trim();
+              } finally {
+                terminal.close();
+              }
+            }
+          : undefined;
+      await gateway.setupSharedClaude(
+        {
+          desktopOnly,
+          mode,
+          provider,
+          renew: reauthorize,
+          acquire,
+          chooseMode:
+            onMac && ask
+              ? async (current) => {
+                  const choice = (
+                    await ask(
+                      current
+                        ? "Claude Desktop currently uses a plan and Claude Code uses regular routing. Choose a shared mode [plan/usage-based]: "
+                        : "Choose the shared Claude mode [plan/usage-based] (usage-based): ",
+                    )
+                  ).toLowerCase();
+                  if (choice === "plan" || choice === "usage-based") return choice;
+                  if (!choice && !current) return "usage-based";
+                  throw new Error("Choose --mode plan or --mode usage-based.");
+                }
+              : undefined,
+          chooseProvider:
+            ask && (() => ask("Claude subscription provider name from your Kimchi organization: ")),
+          verify:
+            ask &&
+            (async () =>
+              ["y", "yes"].includes(
+                (
+                  await ask("Send one short Claude plan request to verify inference? [y/N] ")
+                ).toLowerCase(),
+              )),
         },
-      };
-      if (desktopOnly && setup) await gateway.setupClaudeDesktop(setup, message);
-      else await gateway.enable(signIn(), message, undefined, setup);
+        message,
+      );
       return;
     }
     if (verb === "disable") {
@@ -363,7 +434,7 @@ export async function run(
       return;
     }
     throw new Error(
-      "usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable|setup-claude-desktop|desktop-oauth",
+      "usage: kimchi-bridge gateway start|run|ensure|stop|status|enable|disable|setup|setup-claude-desktop|desktop-oauth",
     );
   }
   if (command === "install") {
