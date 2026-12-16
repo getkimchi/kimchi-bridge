@@ -665,7 +665,16 @@ export function isClaudeModel(name: string): boolean {
   return slug.startsWith("claude-") || slug.startsWith("anthropic/");
 }
 const DESKTOP_ALIAS_PREFIX = "claude-kimchi-";
-const DESKTOP_ALIAS_PATTERN = /^claude-kimchi-[0-9a-f]{20}$/;
+const DESKTOP_ALIAS_DIGEST_LENGTH = 20;
+
+function isDesktopAlias(id: string): boolean {
+  if (!id.startsWith(DESKTOP_ALIAS_PREFIX)) return false;
+  const digest = id.slice(DESKTOP_ALIAS_PREFIX.length);
+  return (
+    digest.length === DESKTOP_ALIAS_DIGEST_LENGTH &&
+    [...digest].every((character) => "0123456789abcdef".includes(character))
+  );
+}
 
 function desktopUsageAliases(slugs: Iterable<string>): Map<string, string> {
   const canonical = new Set(slugs);
@@ -673,7 +682,7 @@ function desktopUsageAliases(slugs: Iterable<string>): Map<string, string> {
   for (const slug of canonical) {
     if (!slug || isClaudeModel(slug)) continue;
     const digest = createHash("sha256").update(slug).digest("hex");
-    const alias = `${DESKTOP_ALIAS_PREFIX}${digest.slice(0, 20)}`;
+    const alias = `${DESKTOP_ALIAS_PREFIX}${digest.slice(0, DESKTOP_ALIAS_DIGEST_LENGTH)}`;
     if (!canonical.has(alias) && !aliases.has(alias)) aliases.set(alias, slug);
   }
   return aliases;
@@ -1550,7 +1559,7 @@ export async function proxyRequest(
     desktopCatalog &&
     (url.pathname === ANTHROPIC_MESSAGES_PATH || inspectAlias) &&
     typeof requested === "string" &&
-    DESKTOP_ALIAS_PATTERN.test(requested) &&
+    isDesktopAlias(requested) &&
     !desktopCatalog.some(({ id }) => id === requested)
   ) {
     const slug = desktopUsageAliases(desktopCatalog.map(({ id }) => id)).get(requested);
@@ -1820,7 +1829,7 @@ async function sharedClaudeRoute(
     } else if (
       typeof model === "string" &&
       isClaudeModel(model) &&
-      (!DESKTOP_ALIAS_PATTERN.test(model) || routing.models.some(({ id }) => id === model))
+      (!isDesktopAlias(model) || routing.models.some(({ id }) => id === model))
     ) {
       return Response.json(
         {
