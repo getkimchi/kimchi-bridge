@@ -92,8 +92,11 @@ const required: Record<string, unknown> = {
   // pull-request-status
   LOOKUP_WINDOW_MS: reconcile.LOOKUP_WINDOW_MS,
   PASS_BUDGET_MS: reconcile.PASS_BUDGET_MS,
+  hydrateWorkPullRequestUpdates: reconcile.hydrateWorkPullRequestUpdates,
+  readWorkPullRequestChanges: reconcile.readWorkPullRequestChanges,
   readWorkPullRequestUpdates: reconcile.readWorkPullRequestUpdates,
   reconcileWorkPullRequests: reconcile.reconcileWorkPullRequests,
+  workPullRequestSnapshot: reconcile.workPullRequestSnapshot,
   api: reconcile.api,
   command: reconcile.command,
   configuredHost: reconcile.configuredHost,

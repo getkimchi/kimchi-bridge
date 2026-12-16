@@ -6,15 +6,18 @@ import {
   encodeSpoolSessionId,
   getNote,
   readRecords,
+  readRecordsTypeAsync,
   setNote,
 } from "../../ledger/records.js";
 import { pinAgentDir } from "../../ledger/store.js";
+import type { WorkRecord } from "../../ledger/work-record.js";
 import {
   importWorkRecordsAsync,
   object,
   workJournalFingerprint,
 } from "../work-attribution/summary.js";
 import { appendWorkRecord } from "../work-attribution.js";
+import { debugWorkAttribution } from "../work-attribution/diagnostics.js";
 import { mergePullRequestLinks as mergePullRequests, pullRequestKey } from "../../ledger/links.js";
 import { api, credential, pages, repositoryIdentity, requestJSON } from "./provider-api.js";
 import {
@@ -94,14 +97,35 @@ interface DiscoveryState {
   /** Give known links first turn after pending lookups exhaust a pass, and vice versa. */
   refreshFirst?: boolean;
   running?: Promise<void>;
+  hydrating?: Promise<void>;
+  hydrated?: boolean;
+  /** Per-commit signatures last returned by readWorkPullRequestChanges. */
+  delivered?: Map<string, string>;
+  /** Keys changed since the last delivery. */
+  dirty?: Set<string>;
+  /** Completed synchronous cache reads; hydration publishes only what they did not fill. */
+  syncEpoch?: number;
 }
 
 const states = new Map<string, DiscoveryState>();
 
 function discoveryState(directory: string): DiscoveryState {
-  const state = states.get(directory) ?? { commits: new Map<string, WorkPullRequestUpdate>() };
+  const state = states.get(directory) ?? {
+    commits: new Map<string, WorkPullRequestUpdate>(),
+    dirty: new Set(),
+  };
   states.set(directory, state);
   return state;
+}
+
+function commitSignature(commit: WorkPullRequestUpdate): string {
+  return JSON.stringify([commit.cwd, commit.recordedAt, commit.prLookup, commit.pullRequests]);
+}
+
+function snapshotDelivered(state: DiscoveryState): Map<string, string> {
+  const delivered = new Map<string, string>();
+  for (const [key, commit] of state.commits) delivered.set(key, commitSignature(commit));
+  return delivered;
 }
 
 function lookupResult(commit: WorkPullRequestUpdate): string {
@@ -206,66 +230,88 @@ function commitKey(row: WorkPullRequestUpdate): string {
   return JSON.stringify([row.workId, row.sessionId, row.repository, row.worktree, row.sha]);
 }
 
-function readCommits(agentDir: string, state: DiscoveryState): void {
+/** Merge one persistently appended commit row, retaining the result of any newer row already read.
+ * The returned update is present only when its user-visible content changed. */
+function mergeCommitRow(state: DiscoveryState, row: WorkRecord): WorkPullRequestUpdate | undefined {
+  if (
+    row.type !== "commit" ||
+    typeof row.cwd !== "string" ||
+    typeof row.repository !== "string" ||
+    typeof row.worktree !== "string" ||
+    typeof row.sha !== "string" ||
+    !SHA.test(row.sha)
+  )
+    return undefined;
+  const commit: WorkPullRequestUpdate = {
+    workId: row.workId,
+    sessionId: row.sessionId,
+    cwd: row.cwd,
+    repository: row.repository,
+    worktree: row.worktree,
+    sha: row.sha,
+    pullRequests: [],
+  };
+
+  const key = commitKey(commit);
+  const existing = state.commits.get(key);
+  commit.recordedAt = existing?.recordedAt;
+  if (
+    timestamp(row.recordedAt) &&
+    !(Date.parse(commit.recordedAt ?? "") <= Date.parse(row.recordedAt))
+  )
+    commit.recordedAt = row.recordedAt;
+  const lookup = row.prLookup;
+  commit.prLookup = existing?.prLookup;
+  if (
+    object(lookup) &&
+    timestamp(lookup.checkedAt) &&
+    (!commit.prLookup || Date.parse(lookup.checkedAt) >= Date.parse(commit.prLookup.checkedAt))
+  ) {
+    const status = lookup.status;
+    if (status === "pending" || status === "linked" || status === "error")
+      commit.prLookup = {
+        status,
+        checkedAt: lookup.checkedAt,
+        ...(typeof lookup.error === "string" ? { error: lookup.error } : {}),
+        ...(lookup.reason === "retry" || lookup.reason === "unsupported"
+          ? { reason: lookup.reason }
+          : {}),
+      };
+  }
+  commit.pullRequests = mergePullRequests(
+    existing?.pullRequests ?? [],
+    storedPullRequests(row.pullRequests),
+  );
+  const changed =
+    !existing ||
+    existing.cwd !== commit.cwd ||
+    existing.recordedAt !== commit.recordedAt ||
+    lookupResult(existing) !== lookupResult(commit) ||
+    JSON.stringify(existing.pullRequests) !== JSON.stringify(commit.pullRequests);
+  state.commits.set(key, commit);
+  if (changed) state.dirty?.add(key);
+  return changed ? commit : undefined;
+}
+
+function readCommits(agentDir: string, state: DiscoveryState): WorkPullRequestUpdate[] {
   const started = Date.now();
   const records = readRecords(agentDir, {
     type: "commit",
     modifiedSince: state.readThrough === undefined ? undefined : state.readThrough - MTIME_SLACK_MS,
   });
+  const changed = new Map<string, WorkPullRequestUpdate>();
   for (const row of records) {
-    if (
-      row.type !== "commit" ||
-      typeof row.cwd !== "string" ||
-      typeof row.repository !== "string" ||
-      typeof row.worktree !== "string" ||
-      typeof row.sha !== "string" ||
-      !SHA.test(row.sha)
-    )
-      continue;
-    const commit: WorkPullRequestUpdate = {
-      workId: row.workId,
-      sessionId: row.sessionId,
-      cwd: row.cwd,
-      repository: row.repository,
-      worktree: row.worktree,
-      sha: row.sha,
-      pullRequests: [],
-    };
-
-    const key = commitKey(commit);
-    const existing = state.commits.get(key);
-    commit.recordedAt = existing?.recordedAt;
-    if (
-      timestamp(row.recordedAt) &&
-      !(Date.parse(commit.recordedAt ?? "") <= Date.parse(row.recordedAt))
-    )
-      commit.recordedAt = row.recordedAt;
-    const lookup = row.prLookup;
-    commit.prLookup = existing?.prLookup;
-    if (
-      object(lookup) &&
-      timestamp(lookup.checkedAt) &&
-      (!commit.prLookup || Date.parse(lookup.checkedAt) >= Date.parse(commit.prLookup.checkedAt))
-    ) {
-      const status = lookup.status;
-      if (status === "pending" || status === "linked" || status === "error")
-        commit.prLookup = {
-          status,
-          checkedAt: lookup.checkedAt,
-          ...(typeof lookup.error === "string" ? { error: lookup.error } : {}),
-          ...(lookup.reason === "retry" || lookup.reason === "unsupported"
-            ? { reason: lookup.reason }
-            : {}),
-        };
-    }
-    commit.pullRequests = mergePullRequests(
-      existing?.pullRequests ?? [],
-      storedPullRequests(row.pullRequests),
-    );
-    state.commits.set(key, commit);
+    const merged = mergeCommitRow(state, row);
+    if (merged) changed.set(commitKey(merged), merged);
   }
   // Never advance this checkpoint after a failed or incomplete source read.
   state.readThrough = started;
+  state.syncEpoch = (state.syncEpoch ?? 0) + 1;
+  if (!state.hydrating) {
+    state.hydrated = true;
+    state.delivered ??= snapshotDelivered(state);
+  }
+  return [...changed.values()];
 }
 
 async function scan(
@@ -284,6 +330,8 @@ async function scan(
   const fingerprint = await workJournalFingerprint(agentDir, check);
   check();
   if (state.journalFingerprint !== fingerprint) await importWorkRecordsAsync(agentDir, check);
+  check();
+  if (state.hydrating) await waitForHydration(state, signal);
   check();
   readCommits(agentDir, state);
   state.journalFingerprint = fingerprint;
@@ -456,7 +504,101 @@ export function readWorkPullRequestUpdates(agentDir: string): WorkPullRequestUpd
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   readCommits(directory, state);
+  // This synchronous caller has just completed its own historical read, even if an
+  // independent hydration is still merging its pages.
   return [...state.commits.values()];
+}
+
+/** Load the historical commit cache in small pages that let the parent's event loop handle input.
+ * Concurrent callers share one read; an aborted or failed read can be retried from scratch. */
+export function hydrateWorkPullRequestUpdates(
+  agentDir: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const directory = resolve(agentDir);
+  const state = discoveryState(directory);
+  if (state.hydrated) return Promise.resolve();
+  if (state.hydrating) {
+    const shared = state.hydrating;
+    return signal ? waitForHydration(state, signal).then(() => shared) : shared;
+  }
+  const started = Date.now();
+  const epoch = state.syncEpoch ?? 0;
+  const hydration: DiscoveryState = { commits: new Map() };
+  const check = () => signal?.throwIfAborted();
+  const hydrating = readRecordsTypeAsync(
+    directory,
+    "commit",
+    check,
+    () => new Promise<void>((resolve) => setImmediate(resolve)),
+    ({ record }) => {
+      mergeCommitRow(hydration, record);
+    },
+  )
+    .then(() => {
+      // Merge into a private map; keep synchronous reads that ran while this load yielded.
+      for (const [key, commit] of hydration.commits) {
+        if ((state.syncEpoch ?? 0) === epoch || !state.commits.has(key))
+          state.commits.set(key, commit);
+      }
+      // A synchronous reader may have advanced the checkpoint while this load yielded.
+      state.readThrough = Math.max(started, state.readThrough ?? 0);
+      state.hydrated = true;
+      state.delivered ??= snapshotDelivered(state);
+      state.dirty?.clear();
+    })
+    .finally(() => {
+      state.hydrating = undefined;
+    });
+  state.hydrating = hydrating;
+  return hydrating;
+}
+
+/** Only durable changes since the previous drain; the historical load is asynchronous and explicit. */
+export function readWorkPullRequestChanges(agentDir: string): WorkPullRequestUpdate[] {
+  const directory = resolve(agentDir);
+  const state = discoveryState(directory);
+  if (!state.hydrated || state.hydrating) return [];
+  readCommits(directory, state);
+  if (!state.delivered) state.delivered = snapshotDelivered(state);
+  const changed: WorkPullRequestUpdate[] = [];
+  for (const key of [...(state.dirty ?? [])]) {
+    state.dirty?.delete(key);
+    const commit = state.commits.get(key);
+    if (!commit) continue;
+    const signature = commitSignature(commit);
+    if (state.delivered.get(key) === signature) continue;
+    state.delivered.set(key, signature);
+    changed.push(commit);
+  }
+  return changed;
+}
+
+/** The in-memory result of the completed historical read; this function performs no I/O. */
+export function workPullRequestSnapshot(agentDir: string): WorkPullRequestUpdate[] {
+  const state = discoveryState(resolve(agentDir));
+  return state.hydrated && !state.hydrating ? [...state.commits.values()] : [];
+}
+
+/** A shared hydration belongs to its original caller. Another pass's abort must stop its
+ * own wait without cancelling that hydration or delaying its bounded unwind behind it. */
+async function waitForHydration(state: DiscoveryState, signal: AbortSignal): Promise<void> {
+  if (!state.hydrating) return;
+  signal.throwIfAborted();
+  const hydrated = state.hydrating.catch((error) => {
+    debugWorkAttribution("Pull-request history preload failed; using the pass read: %o", error);
+  });
+  let aborted = () => {};
+  const canceled = new Promise<void>((resolve) => {
+    aborted = resolve;
+    signal.addEventListener("abort", aborted, { once: true });
+  });
+  try {
+    await Promise.race([hydrated, canceled]);
+  } finally {
+    signal.removeEventListener("abort", aborted);
+  }
+  signal.throwIfAborted();
 }
 
 /** The caller owns the cross-process lease; this guard also prevents overlapping in-process passes. */
@@ -469,7 +611,11 @@ export function reconcileWorkPullRequests(
   const directory = resolve(agentDir);
   const state = discoveryState(directory);
   if (!state.running)
-    state.running = scan(directory, state, signal, assertLease, onUpdate).finally(() => {
+    state.running = (async () => {
+      // The inline pass shares this process's cache and must not start a second historical scan.
+      await waitForHydration(state, signal);
+      await scan(directory, state, signal, assertLease, onUpdate);
+    })().finally(() => {
       state.running = undefined;
     });
   return state.running;

@@ -308,7 +308,9 @@ it("a warm grant fails within the capture window while another process holds the
       failure = error;
     }
     expect(failure).toBeInstanceOf(LedgerBusyError);
-    expect(performance.now() - startedAtMs).toBeLessThan(1500);
+    const elapsed = performance.now() - startedAtMs;
+    expect(elapsed).toBeGreaterThanOrEqual(150);
+    expect(elapsed).toBeLessThan(1500);
   } finally {
     await holder.done;
   }
@@ -347,6 +349,38 @@ it("a cold grant fails within the capture window while another process holds the
     await holder.done;
   }
   expect(acquireLedgerWriterEpoch(dir)).toBe(2);
+}, 10_000);
+
+it("a warm grant with busyMs 0 does not wait for another process's writer", async () => {
+  const dir = agentDir();
+  expect(acquireLedgerWriterEpoch(dir)).toBe(1);
+  const holder = await holdWriter(dir, 1500);
+  try {
+    const startedAtMs = performance.now();
+    expect(() => acquireLedgerWriterEpoch(dir, { busyMs: 0 })).toThrow(LedgerBusyError);
+    // Leave scheduler headroom while proving the 250 ms capture window was not used.
+    expect(performance.now() - startedAtMs).toBeLessThan(100);
+    setNote(dir, "w", "zero-busy-timeout", "restored");
+  } finally {
+    await holder.done;
+  }
+  expect(backendFor(dir).getNote("w", "zero-busy-timeout")).toBe("restored");
+  expect(acquireLedgerWriterEpoch(dir, { busyMs: 0 })).toBe(2);
+}, 10_000);
+
+it("a cold grant with busyMs 0 does not wait and recovers after release", async () => {
+  const dir = agentDir();
+  expect(acquireLedgerWriterEpoch(dir)).toBe(1);
+  closeBackends();
+  const holder = await holdWriter(dir, 1500);
+  try {
+    const startedAtMs = performance.now();
+    expect(() => acquireLedgerWriterEpoch(dir, { busyMs: 0 })).toThrow(LedgerBusyError);
+    expect(performance.now() - startedAtMs).toBeLessThan(100);
+  } finally {
+    await holder.done;
+  }
+  expect(acquireLedgerWriterEpoch(dir, { busyMs: 0 })).toBe(2);
 }, 10_000);
 
 it("a backend without a cross-process store grants no epoch", () => {
