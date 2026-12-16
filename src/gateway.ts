@@ -521,6 +521,8 @@ async function refreshClaudeModelEnv(
 export interface GatewayModel {
   slug: string;
   display_name: string;
+  deprecated_at?: string;
+  serving_action?: string;
   provider?: string;
   reasoning?: boolean;
   input_modalities?: string[];
@@ -646,6 +648,21 @@ export function isClaudeModel(name: string): boolean {
   const slug = name.toLowerCase();
   return slug.startsWith("claude-") || slug.startsWith("anthropic/");
 }
+const DESKTOP_ALIAS_PREFIX = "claude-kimchi-";
+const DESKTOP_ALIAS_PATTERN = /^claude-kimchi-[0-9a-f]{20}$/;
+
+function desktopUsageAliases(slugs: Iterable<string>): Map<string, string> {
+  const canonical = new Set(slugs);
+  const aliases = new Map<string, string>();
+  for (const slug of canonical) {
+    if (!slug || isClaudeModel(slug)) continue;
+    const digest = createHash("sha256").update(slug).digest("hex");
+    const alias = `${DESKTOP_ALIAS_PREFIX}${digest.slice(0, 20)}`;
+    if (!canonical.has(alias) && !aliases.has(alias)) aliases.set(alias, slug);
+  }
+  return aliases;
+}
+
 const DESKTOP_MODE_KEY = "deploymentMode";
 const DESKTOP_LIBRARY_ENTRY = "Kimchi Gateway";
 
@@ -690,15 +707,36 @@ function readDesktopConfig(dir: string): Record<string, unknown> {
  */
 export function writeClaudeDesktopConfig(
   anthropicBaseUrl: string,
-  models: readonly Pick<GatewayModel, "slug">[],
+  models: readonly (Pick<GatewayModel, "slug"> &
+    Partial<Pick<GatewayModel, "display_name" | "deprecated_at" | "serving_action">>)[],
   profile = { name: DESKTOP_LIBRARY_ENTRY, apiKey: PROXY_PLACEHOLDER },
   capture?: (path: string) => void,
+  usageBased = false,
 ): Desktop3pPrevious | null {
   const appData = claudeDesktopAppData();
   if (!appData) return null;
-  const claude = models.filter((m) => isClaudeModel(m.slug));
-  // Without a Claude model the app has nothing to run through the gateway: leave it as it is.
-  if (!claude.length) return null;
+  const claude = models.filter(({ slug }) => isClaudeModel(slug));
+  let inferenceModels: { name: string; labelOverride?: string }[] = claude.map(({ slug }) => ({
+    name: slug,
+  }));
+  if (usageBased) {
+    const catalog = new Map(models.map(({ slug, display_name }) => [slug, display_name]));
+    const hidden = new Set(
+      models
+        .filter(
+          ({ deprecated_at, serving_action }) => deprecated_at || serving_action === "translate",
+        )
+        .map(({ slug }) => slug),
+    );
+    inferenceModels = [...catalog.keys()]
+      .filter((slug) => isClaudeModel(slug) && !hidden.has(slug))
+      .map((name) => ({ name }));
+    for (const [name, slug] of desktopUsageAliases(catalog.keys())) {
+      if (!hidden.has(slug))
+        inferenceModels.push({ name, labelOverride: catalog.get(slug) || slug });
+    }
+  }
+  if (!inferenceModels.length) return null;
 
   const config = readDesktopConfig(appData);
   const previous: Desktop3pPrevious = {
@@ -758,7 +796,7 @@ export function writeClaudeDesktopConfig(
         inferenceCredentialKind: "static",
         // The app's connection test needs a model without discovery, which the
         // proxy does not serve; the fetched list is what Codex catalogs too.
-        inferenceModels: claude.slice(0, 200).map((m) => ({ name: m.slug })),
+        inferenceModels: inferenceModels.slice(0, PICKER_LINEUP_LIMIT),
       },
       null,
       2,
@@ -1426,6 +1464,7 @@ export function sharedClaudeUpstream(apiUrl: string, previous?: string): string 
 }
 
 const ANTHROPIC_MODELS_PATH = "/anthropic/v1/models";
+const ANTHROPIC_MESSAGES_PATH = "/anthropic/v1/messages";
 
 /**
  * The proxy's own Anthropic-style model list, from the catalog `enable` wrote
@@ -1436,6 +1475,7 @@ const ANTHROPIC_MODELS_PATH = "/anthropic/v1/models";
 function anthropicModelsResponse(
   url: URL,
   configured?: readonly DesktopOAuthModel[],
+  desktopAliases?: ReadonlyMap<string, string>,
 ): Response | undefined {
   if (
     url.pathname !== ANTHROPIC_MODELS_PATH &&
@@ -1461,9 +1501,10 @@ function anthropicModelsResponse(
     }
   const requested = decodeURIComponent(url.pathname.slice(ANTHROPIC_MODELS_PATH.length + 1));
   if (requested) {
-    const model = models.find((m) => m.id === requested);
+    const slug = desktopAliases?.get(requested) ?? requested;
+    const model = models.find((m) => m.id === slug);
     return model
-      ? Response.json(model)
+      ? Response.json({ ...model, id: requested })
       : new Response(`model: \`${requested}\` not found\n`, {
           status: 404,
           headers: { "content-type": "text/plain" },
@@ -1482,14 +1523,43 @@ export async function proxyRequest(
   llmBase: string,
   requestAuth?: Record<string, string>,
   rejectRedirect = false,
+  desktopCatalog?: readonly DesktopOAuthModel[],
 ): Promise<Response> {
   const url = new URL(request.url);
   const credential = requestAuth ? undefined : loadCredential();
   const signIn = requestAuth || credential ? undefined : kimchiSignIn();
-  const { body, json } = await inspectRequest(
+  const inspectAlias = desktopCatalog && url.pathname === `${ANTHROPIC_MESSAGES_PATH}/count_tokens`;
+  let { body, json } = await inspectRequest(
     request,
-    request.method === "POST" && BILLED_PATHS.includes(url.pathname),
+    request.method === "POST" && (BILLED_PATHS.includes(url.pathname) || Boolean(inspectAlias)),
   );
+  const requested = requestModel(json);
+  let rewritten = false;
+  if (
+    desktopCatalog &&
+    (url.pathname === ANTHROPIC_MESSAGES_PATH || inspectAlias) &&
+    typeof requested === "string" &&
+    DESKTOP_ALIAS_PATTERN.test(requested) &&
+    !desktopCatalog.some(({ id }) => id === requested)
+  ) {
+    const slug = desktopUsageAliases(desktopCatalog.map(({ id }) => id)).get(requested);
+    if (!slug) {
+      return Response.json(
+        {
+          type: "error",
+          error: {
+            type: "not_found_error",
+            message:
+              "Model is no longer available through Kimchi. Run kimchi bridge setup claude-desktop to refresh the picker.",
+          },
+        },
+        { status: 404 },
+      );
+    }
+    json = { ...(json as Record<string, unknown>), model: slug };
+    body = new TextEncoder().encode(JSON.stringify(json)).buffer;
+    rewritten = true;
+  }
   const auth = requestAuth
     ? { kind: "authenticated" as const, headers: async () => requestAuth }
     : planProxyAuth({
@@ -1514,6 +1584,7 @@ export async function proxyRequest(
   let requestId: string | undefined;
   const forward = async (): Promise<Response> => {
     const headers = forwardHeaders(request.headers, await auth.headers());
+    if (rewritten) headers.delete("content-encoding");
     // Every attempt gets its own tag, so a retry's bill never joins the first attempt's.
     const id = randomUUID();
     const tags = billingTags(headers, json, id);
@@ -1697,7 +1768,12 @@ async function sharedUsageRoute(
   url: URL,
   routing: ClaudeRouting,
 ): Promise<Response> {
-  const models = anthropicModelsResponse(url, routing.models);
+  const desktopCatalog = routing.clients.desktop ? routing.models : undefined;
+  const aliases =
+    desktopCatalog && url.pathname.startsWith(`${ANTHROPIC_MODELS_PATH}/${DESKTOP_ALIAS_PREFIX}`)
+      ? desktopUsageAliases(desktopCatalog.map(({ id }) => id))
+      : undefined;
+  const models = anthropicModelsResponse(url, routing.models, aliases);
   if (models) return models;
   const signIn = await sharedKimchiAuth().catch(() => undefined);
   if (!signIn) return new Response("Kimchi sign-in required.\n", { status: 401 });
@@ -1715,6 +1791,7 @@ async function sharedUsageRoute(
     routing.upstream,
     sharedUsageHeaders(signIn.auth),
     true,
+    desktopCatalog,
   );
 }
 
@@ -2357,12 +2434,13 @@ export async function setupSharedClaude(
         claudeModels,
         { name: DESKTOP_LIBRARY_ENTRY, apiKey: localKey },
         files.capture,
+        routing.mode === "usage-based",
       );
       if (snapshot) {
         snapshots.claudeDesktop = original ?? snapshot;
         clients.desktop = true;
       } else if (setup.desktopOnly || current?.clients.desktop || legacy) {
-        throw new Error("The selected gateway has no Claude models for Desktop.");
+        throw new Error("The selected gateway has no available models for Claude Desktop.");
       }
     }
     const next: GatewayState = {

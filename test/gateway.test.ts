@@ -2800,6 +2800,101 @@ test("shared noninteractive setup defaults to usage based and enrolls both Claud
   expect(desktopEntry().inferenceGatewayApiKey).toBe(routing.localKey);
 });
 
+test("Desktop picker aliases use real usage-based models over the shared Anthropic route", async () => {
+  const key = "castai_v1_shared-usage";
+  kimchiKey(key);
+  desktopInstalled();
+  const glm = { ...models[0], slug: "glm-5.3", display_name: "GLM-5.3" };
+  const deprecated = {
+    ...models[0],
+    deprecated_at: "2026-11-17T14:00:00Z",
+  };
+  const translatedClaude = { ...sonnet[0], slug: "claude-retired", serving_action: "translate" };
+  const calls: Array<{ path: string; model: string; auth: string | null }> = [];
+  process.env.KIMCHI_BASE_URL = server(async (request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/v1/models/metadata") {
+      return Response.json({
+        models: [...sonnet, translatedClaude, glm, glm, models[0], deprecated],
+      });
+    }
+    const { model } = (await request.json()) as { model: string };
+    calls.push({ path, model, auth: request.headers.get("authorization") });
+    if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 8 });
+    return new Response(
+      `event: message_start\ndata: ${JSON.stringify({ message: { model } })}\n\n`,
+      {
+        headers: { "content-type": "text/event-stream" },
+      },
+    );
+  });
+  await setupSharedClaude({ desktopOnly: true, mode: "usage-based" });
+  const routing = loadGatewayState().claudeRouting!;
+  expect(routing.mode).toBe("usage-based");
+  const picker = desktopEntry().inferenceModels as {
+    name: string;
+    labelOverride?: string;
+  }[];
+  expect(picker).toEqual([
+    { name: "claude-sonnet-4-6" },
+    {
+      name: "claude-kimchi-9691a990ed008a6a0ce0",
+      labelOverride: "GLM-5.3",
+    },
+  ]);
+  const alias = picker[1].name;
+  await setupSharedClaude({ desktopOnly: true, mode: "usage-based" });
+  expect(desktopEntry().inferenceModels).toEqual(picker);
+  expect(existsSync(claudeSettingsPath())).toBe(false);
+  expect(existsSync(codexConfigPath())).toBe(false);
+  await withSharedDaemon(routing, async (url) => {
+    const headers = { authorization: `Bearer ${routing.localKey}` };
+    const model = await fetch(`${url}/anthropic/v1/models/${alias}`, {
+      headers,
+    });
+    expect(await model.json()).toMatchObject({
+      id: alias,
+      display_name: "GLM-5.3",
+    });
+    const list = await fetch(`${url}/anthropic/v1/models`, { headers });
+    expect((await list.json()).data.map(({ id }: { id: string }) => id)).not.toContain(alias);
+    const hiddenAlias = `claude-kimchi-${createHash("sha256").update(deprecated.slug).digest("hex").slice(0, 20)}`;
+    const hidden = await fetch(`${url}/anthropic/v1/models/${hiddenAlias}`, { headers });
+    expect(await hidden.json()).toMatchObject({
+      id: hiddenAlias,
+      display_name: deprecated.display_name,
+    });
+    const requestBody = JSON.stringify({ model: alias, stream: true });
+    const stream = await fetch(`${url}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { ...headers, "content-encoding": "zstd" },
+      body: Uint8Array.from(Bun.zstdCompressSync(new TextEncoder().encode(requestBody))),
+    });
+    expect(stream.headers.get("content-type")).toBe("text/event-stream");
+    expect(await stream.text()).toContain(`"model":"${glm.slug}"`);
+    const count = await fetch(`${url}/anthropic/v1/messages/count_tokens`, {
+      method: "POST",
+      headers,
+      body: requestBody,
+    });
+    expect(await count.json()).toEqual({ input_tokens: 8 });
+    const stale = await fetch(`${url}/anthropic/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: "claude-kimchi-00000000000000000000" }),
+    });
+    expect(stale.status).toBe(404);
+    expect(await stale.text()).toContain("Model is no longer available through Kimchi");
+  });
+  expect(calls).toEqual(
+    ["/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"].map((path) => ({
+      path,
+      model: glm.slug,
+      auth: `Bearer ${key}`,
+    })),
+  );
+});
+
 test("shared plan reauthorization preserves CLI settings and rolls back a rejected token", async () => {
   kimchiKey("castai_v1_shared-plan");
   desktopInstalled();
