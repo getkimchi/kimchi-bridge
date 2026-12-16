@@ -147,7 +147,7 @@ test("planProxyAuth keeps the ChatGPT login and adds the Kimchi key for a subscr
   });
 });
 
-test("planProxyAuth keeps the ChatGPT login, Kimchi bearer, and org for auto", async () => {
+test("planProxyAuth keeps the ChatGPT login and carries the org-bound Kimchi bearer in X-Kimchi-Authorization for auto", async () => {
   const credential: OAuthCredential = {
     region: "us",
     tokenUrl: "https://login.kimchi.dev/oauth/token",
@@ -176,8 +176,8 @@ test("planProxyAuth keeps the ChatGPT login, Kimchi bearer, and org for auto", a
     expect(plan.subscription).toBe(true);
     expect(await plan.headers()).toEqual({
       Authorization: "Bearer header.payload.signature",
-      "X-API-Key": "id-token",
-      "X-CastAi-Organization-Id": org,
+      "X-Kimchi-Authorization": "Bearer id-token",
+      "X-Kimchi-Organization-Id": org,
     });
   } finally {
     deleteCredential();

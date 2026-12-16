@@ -1587,7 +1587,7 @@ export async function proxyRequest(
   const signIn = requestAuth || credential ? undefined : kimchiSignIn();
   // An org-bound SSO sign-in serves subscription calls through a fresh bearer, resolved like
   // the shared Claude route resolves its own: seeded from Kimchi's login and refreshed, then
-  // carried in X-Kimchi-Authorization beside the harness's ChatGPT login (ai-enabler #655).
+  // carried in X-Kimchi-Authorization beside the harness's ChatGPT login.
   // Resolved lazily — only a subscription call no other credential can serve consults it — and
   // its failure is logged, so a stale SSO login stays diagnosable from gateway.log.
   const sso =

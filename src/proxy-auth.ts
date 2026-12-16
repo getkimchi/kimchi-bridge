@@ -34,7 +34,7 @@ export interface ProxyAuthInput {
   credential?: OAuthCredential;
   signIn?: SignIn;
   /** Resolves a Kimchi SSO sign-in to a fresh bearer, carried in X-Kimchi-Authorization beside
-   * the harness's ChatGPT login on subscription calls (ai-enabler #655). Consulted only when
+   * the harness's ChatGPT login on subscription calls. Consulted only when
    * nothing else can serve the subscription route — a key or credential present, the resolver
    * is never called — so ordinary traffic never pays its resolution cost, and the two can
    * never mix on one request. An unresolved sign-in leaves the call refused with guidance. */
@@ -48,9 +48,9 @@ export interface ProxyAuthInput {
  * 0005: subscription traffic never lands on an org-keyed row), so the login must ride only on subscription-routed
  * models and auto — attaching it to an ordinary model would make the gateway refuse the org's own provider for it.
  * Auto can use either route at any time, regardless of the route fixed at setup. The Kimchi credential beside the
- * login is an org-less API key in `X-API-Key`, a CAST AI OAuth bearer in `X-API-Key`, or an org-bound SSO token in
- * `X-Kimchi-Authorization` — the gateway takes that one there because an SSO token is not a valid `X-API-Key`
- * (ai-enabler #655). The SSO bearer is resolved lazily, only for a call that would otherwise take the route.
+ * login is an org-less API key in `X-API-Key`, or an org-bound CAST AI SSO bearer in `X-Kimchi-Authorization` —
+ * org-bound bearers travel there because the gateway's subscription provider lookup accepts only a real API key in
+ * `X-API-Key`. The SSO bearer is resolved lazily, only for a call that would otherwise take the route.
  */
 export async function planProxyAuth(input: ProxyAuthInput): Promise<ProxyAuthPlan> {
   const { credential, signIn } = input;
@@ -89,11 +89,16 @@ export async function planProxyAuth(input: ProxyAuthInput): Promise<ProxyAuthPla
         return { Authorization: authorization, "X-API-Key": key! };
       }
       const fresh = await ensureFresh();
-      const refreshed: Record<string, string> = {
-        Authorization: authorization,
-        "X-API-Key": bearerToken(fresh),
-      };
-      if (fresh.orgId) refreshed[ORGANIZATION_HEADER] = fresh.orgId;
+      // An org-bound CAST AI SSO bearer is not a valid X-API-Key: the gateway's subscription
+      // provider lookup accepts only a real key there, while it accepts the bearer beside the
+      // login in X-Kimchi-Authorization.
+      const refreshed: Record<string, string> = fresh.orgId
+        ? {
+            Authorization: authorization,
+            "X-Kimchi-Authorization": `Bearer ${bearerToken(fresh)}`,
+            "X-Kimchi-Organization-Id": fresh.orgId,
+          }
+        : { Authorization: authorization, "X-API-Key": bearerToken(fresh) };
       return refreshed;
     },
   };

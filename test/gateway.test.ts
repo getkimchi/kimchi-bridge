@@ -2120,7 +2120,7 @@ test("proxyRequest normalizes OMP Responses and tags auto with both credentials"
   expect(await recorded("resp_omp")).toBe(seen!.tags!.slice("kimchi-request:".length));
 });
 
-test("proxyRequest refreshes SSO before using its access token for a subscription", async () => {
+test("proxyRequest refreshes SSO and carries it in X-Kimchi-Authorization for a subscription", async () => {
   catalogRoutes({ "gpt-5.4": "kimchi-dev/openai-codex" });
   let refreshes = 0;
   const tokenEndpoint = server(async () => {
@@ -2147,15 +2147,15 @@ test("proxyRequest refreshes SSO before using its access token for a subscriptio
   let seen: {
     path: string;
     authorization: string | null;
-    key: string | null;
-    organization: string | null;
+    kimchiAuthorization: string | null;
+    kimchiOrganization: string | null;
   };
   const upstream = server(async (request) => {
     seen = {
       path: new URL(request.url).pathname,
       authorization: request.headers.get("authorization"),
-      key: request.headers.get("x-api-key"),
-      organization: request.headers.get("x-castai-organization-id"),
+      kimchiAuthorization: request.headers.get("x-kimchi-authorization"),
+      kimchiOrganization: request.headers.get("x-kimchi-organization-id"),
     };
     await request.text();
     return Response.json({ ok: true });
@@ -2173,8 +2173,8 @@ test("proxyRequest refreshes SSO before using its access token for a subscriptio
   expect(seen!).toEqual({
     path: "/openai/v1/responses",
     authorization: "Bearer header.payload.signature",
-    key: "access-refreshed",
-    organization: org,
+    kimchiAuthorization: "Bearer access-refreshed",
+    kimchiOrganization: org,
   });
 });
 
