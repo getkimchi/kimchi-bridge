@@ -8,6 +8,11 @@ const org = "22222222-2222-4222-8222-222222222222";
 
 const responses = "http://127.0.0.1:8766/openai/v1/responses";
 const apiKey = { apiUrl: "https://api.cast.ai", token: "castai_v1_key" };
+const ssoSignIn = {
+  apiUrl: "https://api.cast.ai",
+  token: "sso-access-token",
+  organizationId: org,
+};
 const subscription = () => CODEX_SUBSCRIPTION_ROUTE;
 const ordinary = () => CODEX_ORDINARY_ROUTE;
 
@@ -26,6 +31,64 @@ test("planProxyAuth rejects a request with no sign-in at all", () => {
     routeFor: subscription,
   });
   expect(plan.kind).toBe("unauthenticated");
+});
+
+test("planProxyAuth sends an org-bound SSO sign-in in X-Kimchi-Authorization beside the login", async () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    pathname: "/openai/v1/responses",
+    model: "gpt-6.1-sol",
+    routeFor: subscription,
+    signIn: ssoSignIn,
+    sso: { bearer: "sso-access-token", organizationId: org },
+  });
+  expect(plan.kind).toBe("authenticated");
+  if (plan.kind !== "authenticated") return;
+  expect(plan.subscription).toBe(true);
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer header.payload.signature",
+    "X-Kimchi-Authorization": "Bearer sso-access-token",
+    "X-Kimchi-Organization-Id": org,
+  });
+});
+
+test("planProxyAuth refuses a subscription call whose SSO sign-in has no fresh bearer", () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    pathname: "/openai/v1/responses",
+    model: "gpt-6.1-sol",
+    routeFor: subscription,
+    signIn: ssoSignIn,
+  });
+  expect(plan.kind).toBe("missing-subscription-credentials");
+});
+
+test("planProxyAuth keeps an ordinary model under SSO on the saved sign-in alone", async () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest({ authorization: "Bearer header.payload.signature" }),
+    pathname: "/openai/v1/responses",
+    model: "deepseek-v4",
+    routeFor: ordinary,
+    signIn: ssoSignIn,
+  });
+  expect(plan.kind).toBe("authenticated");
+  if (plan.kind !== "authenticated") return;
+  expect(plan.subscription).toBe(false);
+  expect(await plan.headers()).toEqual({
+    Authorization: "Bearer sso-access-token",
+    "X-CastAi-Organization-Id": org,
+  });
+});
+
+test("planProxyAuth refuses a subscription call under SSO without a ChatGPT login", () => {
+  const plan = planProxyAuth({
+    request: subscriptionRequest({ authorization: "Bearer kimchi-gateway" }),
+    pathname: "/openai/v1/responses",
+    model: "gpt-6.1-sol",
+    routeFor: subscription,
+    signIn: ssoSignIn,
+  });
+  expect(plan.kind).toBe("missing-subscription-credentials");
 });
 
 test("planProxyAuth gives an ordinary model without a ChatGPT login the saved Kimchi key alone", async () => {

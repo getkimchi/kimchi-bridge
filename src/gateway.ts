@@ -1585,6 +1585,20 @@ export async function proxyRequest(
   const url = new URL(request.url);
   const credential = requestAuth ? undefined : loadCredential();
   const signIn = requestAuth || credential ? undefined : kimchiSignIn();
+  // An org-bound SSO sign-in serves subscription calls through a fresh bearer, resolved like
+  // the shared Claude route resolves its own: seeded from Kimchi's login and refreshed, then
+  // carried in X-Kimchi-Authorization beside the harness's ChatGPT login (ai-enabler #655).
+  // The raw saved token never rides that route.
+  const sso =
+    requestAuth || credential || !signIn?.organizationId
+      ? undefined
+      : await sharedKimchiAuth()
+          .then((auth) =>
+            auth.auth.kind === "sso"
+              ? { bearer: auth.auth.bearer, organizationId: auth.auth.organizationId }
+              : undefined,
+          )
+          .catch(() => undefined);
   const inspectAlias = desktopCatalog && url.pathname === ANTHROPIC_COUNT_TOKENS_PATH;
   let { body, json } = await inspectRequest(
     request,
@@ -1626,6 +1640,7 @@ export async function proxyRequest(
         routeFor: proxyRouteFor,
         credential,
         signIn,
+        sso,
       });
   if (auth.kind === "unauthenticated")
     return new Response("Kimchi sign-in required; run kimchi-bridge login\n", {
@@ -1634,7 +1649,7 @@ export async function proxyRequest(
     });
   if (auth.kind === "missing-subscription-credentials")
     return new Response(
-      "this model requires Codex ChatGPT login and CAST AI SSO or a saved Kimchi API key; run kimchi bridge setup\n",
+      "this model requires a ChatGPT login and a Kimchi credential — an API key, Kimchi SSO, or CAST AI SSO; run kimchi bridge setup\n",
       { status: 401, headers: { "content-type": "text/plain" } },
     );
   const upstreamPath = url.pathname === OMP_RESPONSES_PATH ? RESPONSES_PATH : url.pathname;
@@ -2846,7 +2861,9 @@ export async function enable(
       );
     modelHeaders = keyHeaders(saved);
     llmBase = base;
-    subscriptionBase = !saved.organizationId;
+    // An org-bound SSO sign-in serves the subscription route too: the proxy carries its token in
+    // X-Kimchi-Authorization beside the harness's ChatGPT login (ai-enabler #655).
+    subscriptionBase = Boolean(saved.token);
   }
   const subscriptionAvailable = (harness: ChatGPTHarness): boolean =>
     subscriptionBase && chatGPTLogins[harness]();
