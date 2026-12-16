@@ -143,6 +143,31 @@ function kimchiKey(apiKey: string, region = "us") {
   );
 }
 
+/** A Kimchi SSO sign-in in Kimchi's own harness store: an org-bound OAuth login the bridge
+ * seeds a refreshable credential from. */
+function kimchiSso(bearer = "sso-access-token"): void {
+  const path = join(root, "home", ".config", "kimchi", "harness", "auth.json");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      "kimchi-dev": {
+        type: "oauth",
+        region: "us",
+        tokenUrl: "https://login.kimchi.dev/oauth/token",
+        clientId: "c",
+        audience: "https://app.kimchi.dev",
+        useIdToken: false,
+        access: bearer,
+        refresh: "sso-refresh",
+        expires: Date.now() + 3600_000,
+        orgId: org,
+        orgName: "Org",
+      },
+    }),
+  );
+}
+
 function chatGPTLogin(
   value: unknown = {
     auth_mode: "chatgpt",
@@ -420,6 +445,123 @@ test("disable completes when OMP's config cannot be restored", async () => {
   expect(messages.some((message) => message.includes("OMP was not restored"))).toBe(true);
   // The teardown still completed: the proxy mode is off and the state cleared.
   expect(loadGatewayState().enabled).toBe(false);
+});
+
+test("a Kimchi SSO sign-in lists and serves the subscription models beside the ChatGPT login", async () => {
+  fakeOmpCli(true);
+  kimchiSso();
+  chatGPTLogin();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  await enable(
+    { apiUrl: "https://app.kimchi.dev/api", token: "sso-access-token" },
+    undefined,
+    null,
+  );
+  // The listing gates open for SSO: the org-bound sign-in serves the subscription route.
+  expect(JSON.parse(readFileSync(codexCatalogPath(), "utf8")).routes["gpt-6.2-sol"]).toBe(
+    "kimchi-dev/openai-codex",
+  );
+  expect(ompRows().map((row) => row.id)).toContain("gpt-6.2-sol");
+  expect(loadGatewayState().subscriptionModels).toContain("gpt-6.2-sol");
+  // The proxy carries the fresh SSO credential in X-Kimchi-Authorization beside the harness's
+  // ChatGPT login; an ordinary model rides the saved SSO sign-in alone.
+  const seen: Array<Record<string, string | null>> = [];
+  const upstream = server(async (request) => {
+    await request.text();
+    seen.push({
+      authorization: request.headers.get("authorization"),
+      kimchi: request.headers.get("x-kimchi-authorization"),
+      kimchiOrg: request.headers.get("x-kimchi-organization-id"),
+      castOrg: request.headers.get("x-castai-organization-id"),
+      key: request.headers.get("x-api-key"),
+    });
+    return Response.json({ ok: true });
+  });
+  for (const model of ["gpt-6.2-sol", "minimax-m3"])
+    await proxyRequest(
+      new Request("http://127.0.0.1:8766/openai/v1/codex/responses", {
+        method: "POST",
+        headers: { authorization: "Bearer header.payload.signature" },
+        body: JSON.stringify({ model, input: "hi" }),
+      }),
+      upstream,
+    );
+  expect(seen).toEqual([
+    {
+      authorization: "Bearer header.payload.signature",
+      kimchi: "Bearer sso-access-token",
+      kimchiOrg: org,
+      castOrg: null,
+      key: null,
+    },
+    {
+      authorization: "Bearer sso-access-token",
+      kimchi: null,
+      kimchiOrg: null,
+      castOrg: org,
+      key: null,
+    },
+  ]);
+});
+
+test("an SSO sign-in that cannot be resolved keeps the subscription models out of the pickers", async () => {
+  fakeOmpCli(true);
+  chatGPTLogin();
+  // Org-bound, but expired with a dead refresh endpoint: no fresh bearer can be resolved.
+  const path = join(root, "home", ".config", "kimchi", "harness", "auth.json");
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({
+      "kimchi-dev": {
+        type: "oauth",
+        region: "us",
+        tokenUrl: "http://127.0.0.1:9/oauth/token",
+        clientId: "c",
+        audience: "https://app.kimchi.dev",
+        useIdToken: false,
+        access: "stale-sso-token",
+        refresh: "sso-refresh",
+        expires: Date.now() - 60_000,
+        orgId: org,
+        orgName: "Org",
+      },
+    }),
+  );
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  const messages: string[] = [];
+  await enable(
+    { apiUrl: "https://app.kimchi.dev/api", token: "stale-sso-token" },
+    (message) => messages.push(message),
+    null,
+  );
+  // The listing stays consistent with what the proxy can serve: ordinary models and auto only.
+  expect(
+    JSON.parse(readFileSync(codexCatalogPath(), "utf8")).routes["gpt-6.2-sol"],
+  ).toBeUndefined();
+  expect(ompRows().map((row) => row.id)).toEqual(["minimax-m3", "kimi-k2.6", "auto"]);
+  expect(messages.some((message) => message.includes("could not be used for subscription"))).toBe(
+    true,
+  );
+  // A subscription call anyway is refused with guidance, never a stale token.
+  const refused = await proxyRequest(
+    new Request("http://127.0.0.1:8766/openai/v1/responses", {
+      method: "POST",
+      headers: { authorization: "Bearer header.payload.signature" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hi" }),
+    }),
+    "http://127.0.0.1:1",
+  );
+  expect(refused.status).toBe(401);
+  expect(await refused.text()).toContain("kimchi bridge setup");
 });
 
 test("an existing Codex override warns and leaves OMP config untouched while other clients are enabled", async () => {
@@ -1978,7 +2120,7 @@ test("proxyRequest normalizes OMP Responses and tags auto with both credentials"
   expect(await recorded("resp_omp")).toBe(seen!.tags!.slice("kimchi-request:".length));
 });
 
-test("proxyRequest refreshes SSO before using its access token for a subscription", async () => {
+test("proxyRequest refreshes SSO and carries it in X-Kimchi-Authorization for a subscription", async () => {
   catalogRoutes({ "gpt-5.4": "kimchi-dev/openai-codex" });
   let refreshes = 0;
   const tokenEndpoint = server(async () => {
@@ -2005,15 +2147,15 @@ test("proxyRequest refreshes SSO before using its access token for a subscriptio
   let seen: {
     path: string;
     authorization: string | null;
-    key: string | null;
-    organization: string | null;
+    kimchiAuthorization: string | null;
+    kimchiOrganization: string | null;
   };
   const upstream = server(async (request) => {
     seen = {
       path: new URL(request.url).pathname,
       authorization: request.headers.get("authorization"),
-      key: request.headers.get("x-api-key"),
-      organization: request.headers.get("x-castai-organization-id"),
+      kimchiAuthorization: request.headers.get("x-kimchi-authorization"),
+      kimchiOrganization: request.headers.get("x-kimchi-organization-id"),
     };
     await request.text();
     return Response.json({ ok: true });
@@ -2031,8 +2173,8 @@ test("proxyRequest refreshes SSO before using its access token for a subscriptio
   expect(seen!).toEqual({
     path: "/openai/v1/responses",
     authorization: "Bearer header.payload.signature",
-    key: "access-refreshed",
-    organization: org,
+    kimchiAuthorization: "Bearer access-refreshed",
+    kimchiOrganization: org,
   });
 });
 
