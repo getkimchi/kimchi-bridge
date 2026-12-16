@@ -130,3 +130,37 @@ test("Desktop OAuth fetches the provider catalog, filters other models, and keep
     "No Claude models were returned for teams-test",
   );
 });
+
+test("shared plan counts tokens with the selected provider and never follows upstream redirects", async () => {
+  const calls: string[] = [];
+  await using upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (req): Response => {
+      calls.push(new URL(req.url).pathname);
+      expect(req.headers.get("x-provider-name")).toBe("selected-provider");
+      expect(req.headers.get("x-kimchi-authorization")).toBe("Bearer kimchi-sso");
+      expect(req.headers.get("x-kimchi-organization-id")).toBe("selected-org");
+      return Response.redirect(`${upstream.url.origin}/redirected`);
+    },
+  });
+  const handle = desktopOAuthHandler(
+    {
+      ...credentials,
+      kimchiAuth: async () => ({
+        kind: "sso",
+        bearer: "kimchi-sso",
+        organizationId: "selected-org",
+      }),
+    },
+    models,
+    upstream.url.href,
+    undefined,
+    "selected-provider",
+  );
+  const response = await handle(
+    new Request("http://localhost/anthropic/v1/messages/count_tokens", request()),
+  );
+  expect(response.status).toBe(502);
+  expect(calls).toEqual(["/anthropic/v1/messages/count_tokens"]);
+});
