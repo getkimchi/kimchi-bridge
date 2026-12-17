@@ -3083,16 +3083,19 @@ export async function disable(
     restoreClaudeConfig(state.previous?.claude);
     restoreClaudePicker(state.previous?.picker);
     new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
-    if (state.previous?.omp) {
-      // One unreadable OMP config must not stop the teardown: the proxy would keep running and
-      // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
-      try {
-        new OmpInstallation().restore(state.previous.omp);
-      } catch (error) {
-        onMessage?.(
-          `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+  }
+  if (state.previous?.omp) {
+    // OMP is not a CLI: a desktop-only setup (cliSetup "none") leaves the CLI
+    // settings alone, but an OMP wiring is still ours to undo. Skipping it
+    // would leave OMP pointing at a dead proxy after a disable.
+    // One unreadable OMP config must not stop the teardown: the proxy would keep running and
+    // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
+    try {
+      new OmpInstallation().restore(state.previous.omp);
+    } catch (error) {
+      onMessage?.(
+        `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
   if (state.previous?.claudeDesktop) {

@@ -361,6 +361,40 @@ test("enable configures OMP even when the shared Claude routing is already recor
   expect(loadGatewayState().previous?.omp).toBeDefined();
 });
 
+test("enable restores OMP on disable even when a desktop-only setup recorded the routing", async () => {
+  // A desktop-only setup records claudeRouting with cliSetup "none", and the
+  // disable skips the whole CLI restore block for it. An OMP wiring made after
+  // that would never be undone, leaving OMP pointing at a dead proxy.
+  fakeOmpCli(true);
+  oauthCredential();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  saveGatewayState({
+    ...loadGatewayState(),
+    enabled: true,
+    mode: "proxy",
+    cliSetup: "none",
+    claudeRouting: {
+      mode: "usage-based",
+      upstream: "https://llm.kimchi.dev",
+      localKey: "kimchi-local-key",
+      clients: { code: false, desktop: true },
+      models: [],
+    },
+  });
+  await enable(oauthSignIn, undefined, null);
+  expect(loadGatewayState().previous?.omp).toBeDefined();
+  await disable();
+  // The wiring is gone: OMP's provider entry is no longer ours.
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers?.["openai-codex"]).toBeUndefined();
+});
+
 test("OMP without a ChatGPT account gets the ordinary models through the proxy placeholder", async () => {
   fakeOmpCli(false);
   oauthCredential();
