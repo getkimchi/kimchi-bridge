@@ -22,7 +22,7 @@ Kimchi's installer installs the Kimchi CLI and adds the plugins to each official
 curl -fsSL https://github.com/getkimchi/kimchi/releases/latest/download/install.sh | bash
 ```
 
-Start a new Claude Code or Codex session. Codex first shows "Hooks need review"; choose to trust them. If you install Claude Code or Codex later, run Kimchi's installer again.
+Start a new Claude Code or Codex session. Codex first shows "Hooks need review"; choose to trust them. If you install Claude Code, Codex or OMP later, run Kimchi's installer again.
 
 ### Install without Kimchi
 
@@ -54,7 +54,7 @@ Add a version, such as `kimchi-bridge update v0.2.0`, to install that release in
 
 ### Uninstall
 
-1. Finish your active Claude Code and Codex sessions.
+1. Finish your active Claude Code, Codex and OMP sessions.
 2. Upload anything still queued:
 
    ```sh
@@ -135,7 +135,7 @@ and [Desktop gateway authentication](https://claude.com/docs/third-party/claude-
 
 There is nothing to set up: the plugins report with your Kimchi sign-in. They use the API key in `KIMCHI_API_KEY` or `~/.config/kimchi/config.json`, or else your Kimchi SSO login, in Kimchi's region. To sign in or switch accounts, run `kimchi`. Without Kimchi, sign in with `kimchi-bridge login`, described below.
 
-**One sign-in serves both surfaces — routing is opt-in.** When you are signed into Kimchi (key or SSO), `kimchi-bridge login` has nothing to sign in for: it binds the existing Kimchi sign-in for reporting only and does NOT send Claude Code or Codex through the gateway. To route inference through Kimchi, opt in explicitly — during install, on an update that first ships the plugins, or anytime with `kimchi bridge setup` (or `kimchi-bridge gateway enable`; revert with `kimchi bridge disable` / `kimchi-bridge gateway disable`). The separate CAST AI browser sign-in remains available for users who don't sign in with the Kimchi CLI (it enables the gateway as part of that flow).
+**One sign-in serves both surfaces — routing is opt-in.** When you are signed into Kimchi (key or SSO), `kimchi-bridge login` has nothing to sign in for: it binds the existing Kimchi sign-in for reporting only and does NOT send Claude Code, Codex or OMP through the gateway. To route inference through Kimchi, opt in explicitly — during install, on an update that first ships the plugins, or anytime with `kimchi bridge setup` (or `kimchi-bridge gateway enable`; revert with `kimchi bridge disable` / `kimchi-bridge gateway disable`). The separate CAST AI browser sign-in remains available for users who don't sign in with the Kimchi CLI (it enables the gateway as part of that flow).
 
 The plugins also have their own sign-in, a CAST AI single sign-on (OAuth, with automatic token refresh) that works without the Kimchi CLI:
 
@@ -145,7 +145,7 @@ kimchi-bridge login
 
 This opens a browser sign-in, asks for your organization when the account has several, and saves the credential under `~/.local/state/kimchi-bridge`. Inside Claude Code run `/kimchi-login`, in Codex ask it to use the `kimchi-login` skill. When the Kimchi CLI is signed in, `kimchi-bridge login --from-kimchi` reuses its credential without another browser round-trip.
 
-A successful sign-in also routes Claude Code and Codex model requests through the Kimchi LLM gateway (`llm.kimchi.dev`): it writes `~/.claude/settings.json` and `~/.codex/config.toml`, and runs a small local proxy for every sign-in. The proxy keeps OAuth tokens fresh, adds your organization header or API key, and tags each model request with Kimchi's billing tag (`kimchi-request:<id>`), so its cost per PR comes from its own gateway bill.
+A successful sign-in also routes Claude Code, Codex and OMP model requests through the Kimchi LLM gateway (`llm.kimchi.dev`): it writes `~/.claude/settings.json`, `~/.codex/config.toml` and OMP's `models.yml`, and runs a small local proxy for every sign-in. The proxy keeps OAuth tokens fresh, adds your organization header or API key, and tags each model request with Kimchi's billing tag (`kimchi-request:<id>`), so its cost per PR comes from its own gateway bill.
 
 For Codex, `kimchi bridge setup` (or `kimchi-bridge gateway enable`) is the only setup step. It fetches the organization's model feed, writes `~/.codex/config.toml` with one loopback provider plus `~/.codex/model_catalog.json`, and makes the bridge's own sidecar available as that provider's upstream. The real Kimchi credential never appears in the generated TOML: the provider carries a placeholder and the sidecar supplies the live credential per request, so nothing is exported and no manual process step is involved.
 
@@ -448,6 +448,6 @@ Other records connect the request to the commit, or count what couldn't be measu
 
 ## Repository layout
 
-Shared code lives at the top of `src/`: the `kimchi-bridge` command in `cli.ts`, Kimchi's sign-in in `kimchi.ts`, local settings and session binding in `settings.ts`, and platform helpers in `platform.ts`. A plugin's code lives in its own folder under `src/`, and its Claude Code and Codex files in `plugins/<plugin>/claude/` and `plugins/<plugin>/codex/`. The `kimchi-work` plugin uses `src/work/` and `plugins/kimchi-work/`.
+Shared code lives at the top of `src/`: the `kimchi-bridge` command in `cli.ts`, Kimchi's sign-in in `kimchi.ts`, local settings and session binding in `settings.ts`, and platform helpers in `platform.ts`. A plugin's code lives in its own folder under `src/`, its Claude Code and Codex files in `plugins/<plugin>/claude/` and `plugins/<plugin>/codex/`, and its OMP extension in `plugins/<plugin>/omp/`. The `kimchi-work` plugin uses `src/work/` and `plugins/kimchi-work/`.
 
 The standalone binary carries the package that Kimchi's release ships: `pnpm gen` writes it to `.generated/install-assets.json`, and `pnpm test` and `pnpm typecheck` run `gen` first. `pnpm compile vX.Y.Z dist-bin/kimchi-bridge` builds the binary for this machine; a binary built without a version refuses to install. Pushing a `vX.Y.Z` or `vX.Y.Z-rc.N` tag runs `.github/workflows/release.yml`. It builds and signs the four binaries and drafts the release with them, their `checksums.txt`, the standalone `install.sh`, and Kimchi's `kimchi-bridge.tar.gz` and `SHA256SUMS`. The release goes live when you publish the draft.

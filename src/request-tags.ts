@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { stateRoot } from "./settings.ts";
 
 // Kimchi's billing tag (work-attribution/request-tags.ts): the gateway stores each request's tags with its bill, and
-// the backend finds a request's bill by `kimchi-request:<request ID>`. The proxy tags Claude Code and Codex requests
-// the same way, so their calls are priced from their own bills.
+// the backend finds a request's bill by `kimchi-request:<request ID>`. The proxy tags Claude Code, Codex, and OMP
+// requests the same way, so their calls are priced from their own bills.
 
 /** The gateway's limit on combined body and header tags, counted before deduplication. */
 const GATEWAY_TAG_LIMIT = 10;

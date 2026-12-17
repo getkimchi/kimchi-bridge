@@ -115,6 +115,16 @@ test("re-installs only the clients the plugins were added to", async () => {
   expect((await run()).ran).toEqual([`install codex ${prefix}`]);
 });
 
+test("re-installs an OMP-only install", async () => {
+  installed("omp");
+  expect((await run()).ran).toEqual([`install omp ${prefix}`]);
+});
+
+test("re-installs a mixed install that includes OMP through the all selector", async () => {
+  installed("claude", "omp");
+  expect((await run()).ran).toEqual([`install all ${prefix}`]);
+});
+
 test("a pinned release skips the API", async () => {
   installed("claude");
   const result = await run({ requested: "v0.1.0-rc.7" });
@@ -186,6 +196,7 @@ test("without installed plugins only the binary is replaced", async () => {
   const result = await run();
   expect(result.error).toBeUndefined();
   expect(result.output).toContain("The plugins are not installed");
+  expect(result.output).toContain("kimchi-bridge install claude, codex, omp or all");
   expect(result.ran).toEqual([]);
   expect(readFileSync(join(prefix, "bin/kimchi-bridge"), "utf8")).toBe(release.binary);
 });

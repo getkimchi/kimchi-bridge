@@ -196,7 +196,7 @@ export async function run(
           if (!values["reporting-only"]) {
             output(
               "Gateway not enabled: run `kimchi bridge setup` or `kimchi-bridge gateway enable` to route " +
-                "Claude Code and Codex through the Kimchi gateway.\n",
+                "Claude Code, Codex, and OMP through the Kimchi gateway.\n",
             );
           } else {
             output("Reporting only; inference settings are unchanged.\n");

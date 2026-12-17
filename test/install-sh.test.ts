@@ -213,6 +213,7 @@ describe("install.sh", () => {
     expect(result.stderr).toContain("Skipping codex: not installed.");
     expect(result.stdout).toContain("Installed all v0.0.0");
     expect(result.stdout).toContain("omp extension installed");
+    expect(result.stdout).toContain("Start a new Claude Code, Codex, or OMP session");
     expect(readFileSync(join(sandbox.prefix, "installed/omp"), "utf8")).toBe("kimchi-work-0-0-0\n");
     expect(existsSync(join(sandbox.prefix, "installed/claude"))).toBe(false);
     expect(existsSync(join(sandbox.prefix, "installed/codex"))).toBe(false);
