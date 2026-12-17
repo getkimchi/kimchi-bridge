@@ -220,6 +220,7 @@ for cli in "${clients[@]}"; do
       printf '%s\n' "$market" > "$receipt.new"
       mv -- "$receipt.new" "$receipt"
       printf '%s\n' 'omp extension installed'
+      registered=1
     fi
     continue
   fi
@@ -280,4 +281,4 @@ if [[ -n "$standalone" ]]; then
 else
   printf '%s\n' "Installed $client $version." 'Reports with your Kimchi sign-in; sign in by running kimchi, or kimchi-bridge login for the browser SSO.' "Control: $bin_dir/kimchi-bridge status" 'kimchi-bridge login routes model requests through the Kimchi gateway; revert with kimchi-bridge gateway disable.'
 fi
-[[ -z "$registered" ]] || printf '%s\n' 'Start a new Claude Code or Codex session; Codex asks you to trust the hooks.'
+[[ -z "$registered" ]] || printf '%s\n' 'Start a new Claude Code, Codex, or OMP session; Codex asks you to trust the hooks.'

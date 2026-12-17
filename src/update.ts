@@ -86,7 +86,11 @@ async function download(url: string, limit: number, timeout: number): Promise<Bu
 /** The clients the plugins were added to, as install's argument. */
 function installedClient(prefix: string): string | undefined {
   const claude = existsSync(join(prefix, "installed", "claude")),
-    codex = existsSync(join(prefix, "installed", "codex"));
+    codex = existsSync(join(prefix, "installed", "codex")),
+    omp = existsSync(join(prefix, "installed", "omp"));
+  // install.sh has no selector for a mixed set that includes OMP; "all" skips clients that
+  // are not on PATH, so it re-registers the installed ones.
+  if (omp) return claude || codex ? "all" : "omp";
   return claude && codex ? "both" : claude ? "claude" : codex ? "codex" : undefined;
 }
 
@@ -137,7 +141,7 @@ export async function update(options: UpdateOptions): Promise<void> {
     if (!client) {
       placeBinary(file, join(prefix, "bin", "kimchi-bridge"));
       output(
-        `Updated to ${target}. The plugins are not installed: run kimchi-bridge install claude, codex or both.\n`,
+        `Updated to ${target}. The plugins are not installed: run kimchi-bridge install claude, codex, omp or all.\n`,
       );
       return;
     }

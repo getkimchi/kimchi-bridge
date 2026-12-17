@@ -1,5 +1,5 @@
 // Local loopback reverse proxy for the Kimchi LLM gateway, plus the Claude
-// Code and Codex config writers that point the CLIs at it. Every sign-in
+// Code, Codex, and OMP config writers that point the CLIs at it. Every sign-in
 // routes through the proxy: OAuth keeps its bearer fresh and its SSO
 // organization header, an API key rides on each request, and each model
 // request carries Kimchi's billing tag so its bill can be found, as Kimchi's
@@ -2982,7 +2982,9 @@ export async function enable(
   const running = await startEnabledGateway(state);
   onMessage?.(`Gateway enabled through the local proxy (127.0.0.1:${port}).`);
   onMessage?.(
-    "Claude Code and Codex now send their model requests through Kimchi; the /model picker lists them all.",
+    ompSnapshot
+      ? "Claude Code, Codex, and OMP now send their model requests through Kimchi; their model pickers list them all."
+      : "Claude Code and Codex now send their model requests through Kimchi; the /model picker lists them all.",
   );
   if (ompSnapshot)
     onMessage?.("OMP lists the organization's gateway models under openai-codex, `auto` included.");
@@ -3001,20 +3003,25 @@ export async function disable(
 ): Promise<void> {
   using _lock = lockGatewaySetup();
   const state = loadGatewayState();
+  let ompRestored = false;
   if (state.cliSetup !== "none") {
     restoreClaudeConfig(state.previous?.claude);
     restoreClaudePicker(state.previous?.picker);
     new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
-    if (state.previous?.omp) {
-      // One unreadable OMP config must not stop the teardown: the proxy would keep running and
-      // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
-      try {
-        new OmpInstallation().restore(state.previous.omp);
-      } catch (error) {
-        onMessage?.(
-          `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+  }
+  if (state.previous?.omp) {
+    // OMP's wiring is independent of the Claude/Codex CLI teardown: a desktop-only setup
+    // (cliSetup "none") leaves those CLI settings alone, but an OMP wiring is still ours to
+    // undo. One unreadable OMP config must not stop the teardown: the proxy would keep
+    // running and the gateway state stay half-cleared. The wiring can be retried after fixing
+    // the cause.
+    try {
+      new OmpInstallation().restore(state.previous.omp);
+      ompRestored = true;
+    } catch (error) {
+      onMessage?.(
+        `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
   if (state.previous?.claudeDesktop) {
@@ -3045,7 +3052,11 @@ export async function disable(
     await store.remove(id).catch(() => {
       onMessage?.("The Desktop subscription token could not be removed from macOS Keychain.");
     });
-  onMessage?.("Gateway disabled. Claude Code and Codex use their own providers again.");
+  onMessage?.(
+    ompRestored
+      ? "Gateway disabled. Claude Code, Codex, and OMP use their own providers again."
+      : "Gateway disabled. Claude Code and Codex use their own providers again.",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -3066,6 +3077,11 @@ export interface GatewayStatus {
     clients: ClaudeRouting["clients"];
     reauthorizationNeeded?: boolean;
   };
+  omp?: {
+    baseUrl: string;
+    modelCount: number;
+    chatGPTAvailable: boolean;
+  };
 }
 
 export async function status(store = desktopTokenStore): Promise<GatewayStatus> {
@@ -3073,6 +3089,7 @@ export async function status(store = desktopTokenStore): Promise<GatewayStatus> 
   const port = state.mode === "direct" ? undefined : gatewayPort(state);
   const probe = port === undefined ? undefined : await health(port);
   const routing = state.claudeRouting;
+  const omp = state.previous?.omp;
   const claude = routing && {
     mode: routing.mode,
     upstream: routing.upstream,
@@ -3089,6 +3106,15 @@ export async function status(store = desktopTokenStore): Promise<GatewayStatus> 
   return {
     enabled: state.enabled === true,
     ...(claude ? { claude } : {}),
+    ...(omp
+      ? {
+          omp: {
+            baseUrl: omp.baseUrl,
+            modelCount: omp.models?.length ?? 0,
+            chatGPTAvailable: omp.chatGPTAvailable,
+          },
+        }
+      : {}),
     mode: state.mode,
     ...(port === undefined ? {} : { port }),
     pid: probe?.pid,

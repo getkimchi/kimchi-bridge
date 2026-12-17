@@ -1,8 +1,8 @@
 #!/bin/sh
 # Installs kimchi-bridge without Kimchi: downloads this machine's binary from the GitHub release,
 # checks it against the release's checksums and runs `kimchi-bridge install`, which puts the
-# binary in place and adds the plugins to Claude Code and Codex. Released with the binaries, so it
-# always matches them.
+# binary in place and adds the plugins to Claude Code, Codex and OMP. Released with the binaries,
+# so it always matches them.
 #
 #   curl -fsSL https://github.com/getkimchi/kimchi-bridge/releases/latest/download/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- claude    # one client; default: every one installed
@@ -25,13 +25,18 @@ if [ $# -gt 0 ]; then
 else
   # Without a choice, the plugins go to every client installed.
   client=
-  if command -v claude >/dev/null 2>&1; then client=claude; fi
-  if command -v codex >/dev/null 2>&1; then
-    if [ -n "$client" ]; then client=both; else client=codex; fi
+  count=0
+  has_omp=
+  if command -v claude >/dev/null 2>&1; then client=claude; count=$((count + 1)); fi
+  if command -v codex >/dev/null 2>&1; then client=codex; count=$((count + 1)); fi
+  if command -v omp >/dev/null 2>&1; then client=omp; count=$((count + 1)); has_omp=1; fi
+  [ "$count" -gt 0 ] || fail 'Install Claude Code, Codex or OMP first: kimchi-bridge adds its plugins to them.'
+  if [ "$count" -gt 1 ]; then
+    # "both" stays the Claude+Codex selector; any set that includes OMP uses "all".
+    if [ "$count" -eq 2 ] && [ -z "$has_omp" ]; then client=both; else client=all; fi
   fi
-  [ -n "$client" ] || fail 'Install Claude Code or Codex first: kimchi-bridge adds its plugins to them.'
 fi
-case "$client" in claude|codex|both) ;; *) fail 'Choose claude, codex or both.' ;; esac
+case "$client" in claude|codex|omp|all|both) ;; *) fail 'Choose claude, codex, omp or all.' ;; esac
 
 version=${KIMCHI_BRIDGE_VERSION:-}
 case "$version" in

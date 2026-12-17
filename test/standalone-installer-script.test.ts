@@ -109,6 +109,15 @@ test("a pinned release, a named client, and the one client installed", () => {
   expect(ran()).toEqual(["install claude"]);
 }, 30_000);
 
+test("installs for OMP alone or alongside another client", () => {
+  let { env, ran } = machine({ clients: ["omp"] });
+  expect(install(env).status).toBe(0);
+  expect(ran()).toEqual(["install omp"]);
+  ({ env, ran } = machine({ clients: ["claude", "omp"] }));
+  expect(install(env).status).toBe(0);
+  expect(ran()).toEqual(["install all"]);
+}, 30_000);
+
 test("a checksum mismatch runs and installs nothing", () => {
   const { prefix, env, ran } = machine({ checksum: "0".repeat(64) });
   const result = install(env);
@@ -129,8 +138,8 @@ test("a failed install fails the installer and leaves no download behind", () =>
 
 test("refuses before downloading without a client, a valid choice or a valid tag", () => {
   const { env, urls } = machine({ clients: [] });
-  expect(install(env).output).toContain("Install Claude Code or Codex first");
-  expect(install(env, ["cursor"]).output).toContain("Choose claude, codex or both.");
+  expect(install(env).output).toContain("Install Claude Code, Codex or OMP first");
+  expect(install(env, ["cursor"]).output).toContain("Choose claude, codex, omp or all.");
   const tag = install({ ...env, KIMCHI_BRIDGE_VERSION: "v1/../../evil" }, ["claude"]);
   expect(tag.status).toBe(1);
   expect(tag.output).toContain("Invalid release tag");
