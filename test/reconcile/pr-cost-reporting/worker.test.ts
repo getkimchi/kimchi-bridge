@@ -383,6 +383,18 @@ async function seedCoverageEvents(
   pendingBatch.mockImplementation((...args) => outboxReal.pendingBatch(...args));
 }
 
+function acceptedEventResponse(init?: RequestInit): Response {
+  const batch: Batch = JSON.parse(String(init?.body)).batch;
+  return Response.json({
+    batchId: batch.id,
+    receipts: batch.events.map((event) => ({
+      id: event.id,
+      revision: event.revision,
+      status: "accepted",
+    })),
+  });
+}
+
 function acceptEventBatches(
   onBatch?: (attempt: number, batch: Batch) => Response | undefined | Promise<Response | undefined>,
 ): void {
@@ -394,14 +406,7 @@ function acceptEventBatches(
       const batch: Batch = JSON.parse(String(init?.body)).batch;
       const intercepted = await onBatch?.(++attempts, batch);
       if (intercepted) return intercepted;
-      return Response.json({
-        batchId: batch.id,
-        receipts: batch.events.map((event) => ({
-          id: event.id,
-          revision: event.revision,
-          status: "accepted",
-        })),
-      });
+      return acceptedEventResponse(init);
     },
   );
 }
@@ -911,6 +916,120 @@ describe("account-fenced reporting delivery", () => {
       }
     },
   );
+
+  it("clears a stale delivery error after a successful snapshot delivery", async () => {
+    respond(accepted);
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliver();
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  it("clears the stale error after a previously failed event batch later succeeds", async () => {
+    const { accountId } = await seedRetryingEventBatch();
+    acceptEventBatches();
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect(backendFor(directory).getNote("pr-cost-delivery", accountId)).toBeUndefined();
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  each([
+    "PR cost event upload unavailable",
+    "PR cost event upload returned HTTP 503",
+    "PR reporting is not allowed for this API key (HTTP 403)",
+    "PR reporting could not deliver queued reports",
+  ])("clears stale delivery error %s after a successful event delivery", async (stale) => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    acceptEventBatches();
+    await recordReportingError(directory, stale);
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  it("keeps a stale delivery error while another snapshot error remains", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    http.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("api-keys:verify"))
+        return Response.json({ organizationId: org, userId: user });
+      if (url.endsWith("/pr-cost-snapshots")) return new Response(null, { status: 503 });
+      return acceptedEventResponse(init);
+    });
+    await deliverSnapshots(directory, "/project", new AbortController().signal, () => {});
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  it("keeps a stale delivery error while another event account still has a retry note", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    const backend = backendFor(directory);
+    const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
+    const otherBatchId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    backend.insertOutboxBatch({
+      id: otherBatchId,
+      accountKey: otherKey,
+      body: new Uint8Array(),
+      eventIds: [],
+      createdAt: Date.now(),
+      orderKey: "",
+    });
+    backend.putNote(
+      "pr-cost-delivery",
+      otherKey,
+      JSON.stringify({
+        batchId: otherBatchId,
+        attempts: 1,
+        retryAt: Date.now() + 60_000,
+        resume: backend.getNote("agent", "legacy-snapshot-resume"),
+        error: "other event account failed",
+      }),
+    );
+    acceptEventBatches();
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  it("keeps a stale delivery error after snapshot success while an event error remains", async () => {
+    const backend = backendFor(directory);
+    const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
+    const otherBatchId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    backend.insertOutboxBatch({
+      id: otherBatchId,
+      accountKey: otherKey,
+      body: new Uint8Array(),
+      eventIds: [],
+      createdAt: Date.now(),
+      orderKey: "",
+    });
+    backend.putNote(
+      "pr-cost-delivery",
+      otherKey,
+      JSON.stringify({
+        batchId: otherBatchId,
+        attempts: 1,
+        retryAt: Date.now() + 60_000,
+        resume: backend.getNote("agent", "legacy-snapshot-resume"),
+        error: "other event account failed",
+      }),
+    );
+    respond(accepted);
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliver();
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  each([
+    "PR reporting could not capture a complete inventory; previous reports were retained",
+    "Some PR cost events are waiting for complete original evidence or a repository identity",
+  ])("keeps capture error %s after a successful event delivery", async (captureError) => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    acceptEventBatches();
+    await recordReportingError(directory, captureError);
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe(captureError);
+  });
 
   it("still delivers a snapshot queued under the legacy console platform API base", async () => {
     // Snapshots queued before the platform API moved to the region's API origin

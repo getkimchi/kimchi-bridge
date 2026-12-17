@@ -762,6 +762,22 @@ export function recordReportingError(
   });
 }
 
+/** Clear a stale top-level error only while it still matches and no pending snapshot error exists. */
+export function clearReportingError(agentDir: string, expected: string): Promise<ReportingState> {
+  return update(agentDir, (state) => {
+    if (!state.enabled || state.error !== expected) return;
+    if (
+      Object.values(state.entries).some(
+        (entry) =>
+          (entry.pending !== undefined || entry.pendingId !== undefined) &&
+          entry.lastError !== undefined,
+      )
+    )
+      return;
+    state.error = undefined;
+  });
+}
+
 /**
  * Replaces a repository's entire inventory. The fsynced rename completes before delivery can begin.
  * Every change replaces the pending snapshot; whether it may skip the upload window is decided here.
