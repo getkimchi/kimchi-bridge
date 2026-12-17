@@ -3008,17 +3008,20 @@ export async function disable(
     restoreClaudeConfig(state.previous?.claude);
     restoreClaudePicker(state.previous?.picker);
     new CodexInstallation().restore({ topLevel: state.previous?.codexTopLevel });
-    if (state.previous?.omp) {
-      // One unreadable OMP config must not stop the teardown: the proxy would keep running and
-      // the gateway state stay half-cleared. The wiring can be retried after fixing the cause.
-      try {
-        new OmpInstallation().restore(state.previous.omp);
-        ompRestored = true;
-      } catch (error) {
-        onMessage?.(
-          `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
+  }
+  if (state.previous?.omp) {
+    // OMP's wiring is independent of the Claude/Codex CLI teardown: a desktop-only setup
+    // (cliSetup "none") leaves those CLI settings alone, but an OMP wiring is still ours to
+    // undo. One unreadable OMP config must not stop the teardown: the proxy would keep
+    // running and the gateway state stay half-cleared. The wiring can be retried after fixing
+    // the cause.
+    try {
+      new OmpInstallation().restore(state.previous.omp);
+      ompRestored = true;
+    } catch (error) {
+      onMessage?.(
+        `OMP was not restored: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
   if (state.previous?.claudeDesktop) {
@@ -3107,7 +3110,7 @@ export async function status(store = desktopTokenStore): Promise<GatewayStatus> 
       ? {
           omp: {
             baseUrl: omp.baseUrl,
-            modelCount: omp.models.length,
+            modelCount: omp.models?.length ?? 0,
             chatGPTAvailable: omp.chatGPTAvailable,
           },
         }

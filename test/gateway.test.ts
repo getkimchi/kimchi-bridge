@@ -38,6 +38,7 @@ import {
   type GatewayModel,
   type GatewayState,
 } from "../src/gateway.ts";
+import type { OmpSnapshot } from "../src/omp.ts";
 import {
   buildCodexCatalog,
   buildCodexToml,
@@ -456,6 +457,41 @@ test("disable completes when OMP's config cannot be restored", async () => {
   );
   // The teardown still completed: the proxy mode is off and the state cleared.
   expect(loadGatewayState().enabled).toBe(false);
+});
+
+test("disable restores OMP even when the setup left cliSetup none", async () => {
+  fakeOmpCli(true);
+  const agent = process.env.PI_CODING_AGENT_DIR!;
+  const modelsPath = join(agent, "models.yml");
+  const settingsPath = join(agent, "config.yml");
+  writeFileSync(
+    modelsPath,
+    `providers:\n  openai-codex:\n    baseUrl: http://127.0.0.1:8766/openai/v1\n    api: openai-codex-responses\n    apiKey: ${PROXY_PLACEHOLDER}\n    models:\n      - id: auto\n        name: Auto\n        api: openai-codex-responses\n`,
+  );
+  writeFileSync(settingsPath, "enabledModels:\n  - openai-codex/auto\n");
+  saveGatewayState({
+    enabled: true,
+    mode: "proxy",
+    cliSetup: "none",
+    previous: {
+      omp: {
+        path: modelsPath,
+        settingsPath,
+        baseUrl: "http://127.0.0.1:8766/openai/v1",
+        chatGPTAvailable: false,
+        models: [{ id: "auto", name: "Auto", api: "openai-codex-responses" }],
+        enabledModels: { wrote: ["openai-codex/auto"], previous: null },
+      },
+    },
+  });
+  const messages: string[] = [];
+  await disable((message) => messages.push(message));
+  const restored = parseYaml(readFileSync(modelsPath, "utf8"));
+  expect(restored?.providers?.["openai-codex"]).toBeUndefined();
+  expect(parseYaml(readFileSync(settingsPath, "utf8"))?.enabledModels).toBeUndefined();
+  expect(messages).toContain(
+    "Gateway disabled. Claude Code, Codex, and OMP use their own providers again.",
+  );
 });
 
 test("a Kimchi SSO sign-in lists and serves the subscription models beside the ChatGPT login", async () => {
@@ -2812,6 +2848,27 @@ test("Status reports the OMP wiring", async () => {
     baseUrl: "http://127.0.0.1:8766/openai/v1",
     modelCount: 2,
     chatGPTAvailable: false,
+  });
+});
+
+test("Status survives an OMP snapshot without a model list", async () => {
+  saveGatewayState({
+    enabled: true,
+    mode: "proxy",
+    port: 1,
+    previous: {
+      omp: {
+        path: join(root, "home", ".omp", "agent", "models.yml"),
+        settingsPath: join(root, "home", ".omp", "agent", "config.yml"),
+        baseUrl: "http://127.0.0.1:8766/openai/v1",
+        chatGPTAvailable: true,
+      } as unknown as OmpSnapshot,
+    },
+  });
+  expect((await status()).omp).toEqual({
+    baseUrl: "http://127.0.0.1:8766/openai/v1",
+    modelCount: 0,
+    chatGPTAvailable: true,
   });
 });
 
