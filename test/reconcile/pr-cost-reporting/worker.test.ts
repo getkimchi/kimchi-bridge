@@ -334,16 +334,31 @@ afterEach(async () => {
   // Restores the spyOn'd globals (Date.now, Math.random, node:fs) like vi.restoreAllMocks.
   mock.restore();
   useTxClock(null);
-  // bun test keeps mock.module registrations for the rest of the run, so the file loaded
-  // next sees whatever implementations this suite last installed. buildEvents and
-  // observeEvents end on their no-op stand-ins after the final test, which would silently
-  // drop real reports and events for any later suite importing these modules; both return to
-  // full pass-through here so the registered mocks behave exactly like the real exports.
+  // bun test keeps mock.module registrations for the rest of the run. Restore every mocked
+  // implementation to its real export so later suites never inherit a test-specific override.
   buildEvents.mockImplementation((...args) => eventsReal.buildEvents(...args));
   observeEvents.mockImplementation((...args) => {
     outboxReal.observeEvents(...args);
     return undefined;
   });
+  pendingBatch.mockImplementation((...args) => outboxReal.pendingBatch(...args));
+  readOutboxStatus.mockImplementation((...args) => outboxReal.readOutboxStatus(...args));
+  outboxDeliveryStatus.mockImplementation((...args) => outboxReal.outboxDeliveryStatus(...args));
+  readWorkCostReportAsync.mockImplementation((...args) =>
+    costSyncReal.readWorkCostReportAsync(...args),
+  );
+  importWorkRecordsAsync.mockImplementation((...args) =>
+    summaryReal.importWorkRecordsAsync(...args),
+  );
+  readWorkRecords.mockImplementation((...args) => summaryReal.readWorkRecords(...args));
+  calculatePullRequestCostsAsync.mockImplementation((...args) =>
+    costsReal.calculatePullRequestCostsAsync(...args),
+  );
+  lookupRepositoryIdentity.mockImplementation((...args) =>
+    providerApiReal.lookupRepositoryIdentity(...args),
+  );
+  freezeSnapshots.mockImplementation((...args) => queueReal.freezeSnapshots(...args));
+  writeFileDurably.mockImplementation((...args) => durableReal.writeFileDurably(...args));
   setDefaultHostPorts(undefined);
   await flushWorkSummaries();
   await rm(directory, { recursive: true, force: true });
@@ -383,6 +398,18 @@ async function seedCoverageEvents(
   pendingBatch.mockImplementation((...args) => outboxReal.pendingBatch(...args));
 }
 
+function acceptedEventResponse(init?: RequestInit): Response {
+  const batch: Batch = JSON.parse(String(init?.body)).batch;
+  return Response.json({
+    batchId: batch.id,
+    receipts: batch.events.map((event) => ({
+      id: event.id,
+      revision: event.revision,
+      status: "accepted",
+    })),
+  });
+}
+
 function acceptEventBatches(
   onBatch?: (attempt: number, batch: Batch) => Response | undefined | Promise<Response | undefined>,
 ): void {
@@ -394,15 +421,69 @@ function acceptEventBatches(
       const batch: Batch = JSON.parse(String(init?.body)).batch;
       const intercepted = await onBatch?.(++attempts, batch);
       if (intercepted) return intercepted;
-      return Response.json({
-        batchId: batch.id,
-        receipts: batch.events.map((event) => ({
-          id: event.id,
-          revision: event.revision,
-          status: "accepted",
-        })),
+      return acceptedEventResponse(init);
+    },
+  );
+}
+
+function hangUploads(onUpload?: () => void | Promise<void>): void {
+  http.mockImplementation(
+    async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (String(input).endsWith("api-keys:verify"))
+        return Response.json({ organizationId: org, userId: user });
+      await onUpload?.();
+      const signal = init?.signal;
+      if (!signal) throw new Error("The delivery request has no cancellation signal");
+      return new Promise<Response>((_resolve, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        else
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
       });
     },
+  );
+}
+
+async function seedRetryingEventBatch() {
+  const backend = backendFor(directory);
+  const accountId = accountKey(content.account);
+  await seedCoverageEvents(accountId, 1);
+  outboxReal.pendingBatch(directory, accountId, () => {});
+  const batch = backend.getOutboxBatch(accountId);
+  if (!batch) throw new Error("The seeded event batch is missing");
+  const note = JSON.stringify({
+    batchId: batch.id,
+    attempts: 2,
+    retryAt: Date.now(),
+    resume: backend.getNote("agent", "legacy-snapshot-resume"),
+    error: "previous failure",
+  });
+  backend.putNote("pr-cost-delivery", accountId, note);
+  return { accountId, batch, note };
+}
+
+function seedOtherAccountRetry(batchId: string) {
+  const backend = backendFor(directory);
+  const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
+  backend.insertOutboxBatch({
+    id: batchId,
+    accountKey: otherKey,
+    body: new Uint8Array(),
+    eventIds: [],
+    createdAt: Date.now(),
+    orderKey: "",
+  });
+  backend.putNote(
+    "pr-cost-delivery",
+    otherKey,
+    JSON.stringify({
+      batchId,
+      attempts: 1,
+      retryAt: Date.now() + 60_000,
+      resume: backend.getNote("agent", "legacy-snapshot-resume"),
+      error: "other event account failed",
+    }),
   );
 }
 
@@ -637,37 +718,315 @@ describe("account-fenced reporting delivery", () => {
     },
   );
 
-  each(["an opt-out", "an endpoint change"])(
-    "ends the pass without a backoff when %s interrupts the verification",
+  it("cancels without a backoff when an opt-out interrupts verification", async () => {
+    const accountId = accountKey(content.account);
+    backendFor(directory).insertOutboxBatch({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      accountKey: accountId,
+      body: new Uint8Array(),
+      eventIds: [],
+      createdAt: Date.now(),
+      orderKey: "",
+    });
+    http.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      await setReportingEnabled(directory, false);
+      const signal = init?.signal;
+      if (!signal) throw new Error("The verification request has no cancellation signal");
+      return new Promise<Response>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      );
+    });
+    await expect(
+      deliverEvents(directory, "/project", new AbortController().signal, () => {}),
+    ).resolves.toBeUndefined();
+    expect(http).toHaveBeenCalledTimes(1);
+    expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+      { kind: "delivery", outcome: "canceled" },
+    ]);
+    expect(backendFor(directory).getNote("pr-cost-delivery", accountId)).toBeUndefined();
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  it("still rejects without a backoff when the endpoint changes during verification", async () => {
+    const accountId = accountKey(content.account);
+    backendFor(directory).insertOutboxBatch({
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      accountKey: accountId,
+      body: new Uint8Array(),
+      eventIds: [],
+      createdAt: Date.now(),
+      orderKey: "",
+    });
+    http.mockImplementation(async () => {
+      endpoint = "https://other.example";
+      return Response.json({ organizationId: org, userId: user });
+    });
+    await expect(
+      deliverEvents(directory, "/project", new AbortController().signal, () => {}),
+    ).rejects.toThrow("PR reporting credentials changed");
+    expect(http).toHaveBeenCalledTimes(1);
+    expect(backendFor(directory).getNote("pr-cost-delivery", accountId)).toBeUndefined();
+  });
+
+  each(["deadline", "outer signal", "opt-out"])(
+    "cancels a snapshot upload stopped by %s without failure bookkeeping",
     async (interruption) => {
-      const accountId = accountKey(content.account);
-      backendFor(directory).insertOutboxBatch({
-        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-        accountKey: accountId,
-        body: new Uint8Array(),
-        eventIds: [],
-        createdAt: Date.now(),
-        orderKey: "",
-      });
-      http.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
-        if (interruption === "an endpoint change") {
-          endpoint = "https://other.example";
-          return Response.json({ organizationId: org, userId: user });
-        }
-        await setReportingEnabled(directory, false);
-        return new Promise((_resolve, reject) =>
-          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
-            once: true,
-          }),
-        );
+      const before = await readReportingState(directory);
+      const retryFields = (state: typeof before) => {
+        const entry = Object.values(state.entries)[0];
+        return {
+          attempts: entry.attempts,
+          retryAt: entry.retryAt,
+          uploadedAt: entry.uploadedAt,
+          lastError: entry.lastError,
+          error: state.error,
+        };
+      };
+      const abort = new AbortController();
+      hangUploads(async () => {
+        if (interruption === "outer signal") abort.abort();
+        if (interruption === "opt-out") await setReportingEnabled(directory, false);
       });
       await expect(
-        deliverEvents(directory, "/project", new AbortController().signal, () => {}),
-      ).rejects.toThrow();
-      expect(http).toHaveBeenCalledTimes(1);
-      expect(backendFor(directory).getNote("pr-cost-delivery", accountId)).toBeUndefined();
+        deliverSnapshots(
+          directory,
+          "/project",
+          abort.signal,
+          () => {},
+          interruption === "deadline" ? Date.now() + 1_000 : Date.now() + 60_000,
+        ),
+      ).resolves.toBeUndefined();
+      const after = await readReportingState(directory);
+      expect(retryFields(after)).toEqual(retryFields(before));
+      expect(after.enabled).toBe(interruption !== "opt-out");
+      expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+        { kind: "delivery", outcome: "canceled" },
+      ]);
+      const entry = Object.values(after.entries)[0];
+      expect(entry.dead).toBeUndefined();
+      expect(readPendingBody(directory, entry)).toBeDefined();
     },
   );
+
+  each(["deadline", "outer signal", "opt-out"])(
+    "cancels an event upload stopped by %s without failure bookkeeping",
+    async (interruption) => {
+      const { accountId, batch, note } = await seedRetryingEventBatch();
+      const before = await readReportingState(directory);
+      const abort = new AbortController();
+      hangUploads(async () => {
+        if (interruption === "outer signal") abort.abort();
+        if (interruption === "opt-out") await setReportingEnabled(directory, false);
+      });
+      await expect(
+        deliverEvents(
+          directory,
+          "/project",
+          abort.signal,
+          () => {},
+          interruption === "deadline" ? Date.now() + 1_000 : Date.now() + 60_000,
+        ),
+      ).resolves.toBeUndefined();
+      const backend = backendFor(directory);
+      expect(backend.getNote("pr-cost-delivery", accountId)).toBe(note);
+      expect(backend.getOutboxBatch(accountId)).toEqual(batch);
+      expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+        { kind: "delivery", outcome: "canceled" },
+      ]);
+      expect((await readReportingState(directory)).error).toBe(before.error);
+    },
+  );
+
+  it("returns cleanly when cancellation interrupts snapshot preparation", async () => {
+    const before = await readReportingState(directory);
+    const abort = new AbortController();
+    freezeSnapshots.mockImplementationOnce(async () => {
+      abort.abort();
+      throw abort.signal.reason;
+    });
+    await expect(
+      deliverSnapshots(directory, "/project", abort.signal, () => {}),
+    ).resolves.toBeUndefined();
+    expect(await readReportingState(directory)).toEqual(before);
+    expect(http).not.toHaveBeenCalled();
+    expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([]);
+  });
+
+  it("returns cleanly when cancellation interrupts the next event batch read", async () => {
+    const storedKey = accountKey(content.account);
+    await seedCoverageEvents(storedKey, 250);
+    acceptEventBatches();
+    const abort = new AbortController();
+    let reads = 0;
+    pendingBatch.mockImplementation((...args) => {
+      reads++;
+      // Calls one and two read and dispatch the first batch; call three reads the next one.
+      if (reads === 3) {
+        abort.abort();
+        throw abort.signal.reason;
+      }
+      return outboxReal.pendingBatch(...args);
+    });
+    await expect(
+      deliverEvents(directory, "/project", abort.signal, () => {}),
+    ).resolves.toBeUndefined();
+    expect(eventUploads()).toHaveLength(1);
+    expect(reads).toBe(3);
+    expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+      { kind: "delivery", outcome: "success" },
+    ]);
+    expect((await readReportingState(directory)).error).toBeUndefined();
+    expect(
+      outboxReal.readOutboxStatus(directory).find((status) => status.accountKey === storedKey),
+    ).toMatchObject({ pending: 150, acknowledged: 100 });
+  });
+
+  each(["snapshot", "event"])(
+    "keeps failure bookkeeping for a real %s upload error",
+    async (delivery) => {
+      const { accountId, note } =
+        delivery === "event" ? await seedRetryingEventBatch() : { accountId: "", note: "" };
+      http.mockImplementation(async (input: RequestInfo | URL): Promise<Response> => {
+        if (String(input).endsWith("api-keys:verify"))
+          return Response.json({ organizationId: org, userId: user });
+        return new Response(null, { status: 503 });
+      });
+      const signal = new AbortController().signal;
+      if (delivery === "snapshot") await deliverSnapshots(directory, "/project", signal, () => {});
+      else await deliverEvents(directory, "/project", signal, () => {});
+      expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+        { kind: "delivery", outcome: "failed" },
+      ]);
+      if (delivery === "snapshot") {
+        const state = await readReportingState(directory);
+        const entry = Object.values(state.entries)[0];
+        expect(entry).toMatchObject({
+          attempts: 1,
+          lastError: "PR reporting returned HTTP 503",
+        });
+        expect(entry.retryAt).toBeGreaterThan(Date.now() + 20_000);
+        expect(state.error).toBeUndefined();
+      } else {
+        const retry = JSON.parse(backendFor(directory).getNote("pr-cost-delivery", accountId)!);
+        expect(retry).toMatchObject({
+          attempts: 3,
+          error: "PR cost event upload returned HTTP 503",
+        });
+        expect(retry.retryAt).toBeGreaterThan(Date.now() + 20_000);
+        expect(retry.retryAt).not.toBe(JSON.parse(note).retryAt);
+        expect((await readReportingState(directory)).error).toBe(
+          "PR cost event upload returned HTTP 503",
+        );
+      }
+    },
+  );
+
+  each(["snapshot", "event"])(
+    "keeps failure bookkeeping when a real %s fetch rejects",
+    async (delivery) => {
+      const { accountId } =
+        delivery === "event" ? await seedRetryingEventBatch() : { accountId: "" };
+      const failure = new Error("socket unavailable");
+      http.mockImplementation(async (input: RequestInfo | URL): Promise<Response> => {
+        if (String(input).endsWith("api-keys:verify"))
+          return Response.json({ organizationId: org, userId: user });
+        throw failure;
+      });
+      const signal = new AbortController().signal;
+      if (delivery === "snapshot") await deliverSnapshots(directory, "/project", signal, () => {});
+      else await deliverEvents(directory, "/project", signal, () => {});
+      expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+        { kind: "delivery", outcome: "failed" },
+      ]);
+      if (delivery === "snapshot") {
+        const state = await readReportingState(directory);
+        expect(Object.values(state.entries)[0]).toMatchObject({
+          attempts: 1,
+          lastError: "PR reporting request unavailable",
+        });
+        expect(state.error).toBeUndefined();
+      } else {
+        expect(
+          JSON.parse(backendFor(directory).getNote("pr-cost-delivery", accountId)!),
+        ).toMatchObject({ attempts: 3, error: "PR cost event upload unavailable" });
+        expect((await readReportingState(directory)).error).toBe(
+          "PR cost event upload unavailable",
+        );
+      }
+    },
+  );
+
+  it("clears a stale delivery error after a successful snapshot delivery", async () => {
+    respond(accepted);
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliver();
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  it("clears the stale error after a previously failed event batch later succeeds", async () => {
+    const { accountId } = await seedRetryingEventBatch();
+    acceptEventBatches();
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect(backendFor(directory).getNote("pr-cost-delivery", accountId)).toBeUndefined();
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  each([
+    "PR cost event upload unavailable",
+    "PR cost event upload returned HTTP 503",
+    "PR reporting is not allowed for this API key (HTTP 403)",
+    "PR reporting could not deliver queued reports",
+  ])("clears stale delivery error %s after a successful event delivery", async (stale) => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    acceptEventBatches();
+    await recordReportingError(directory, stale);
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBeUndefined();
+  });
+
+  it("keeps a stale delivery error while another snapshot error remains", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    http.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("api-keys:verify"))
+        return Response.json({ organizationId: org, userId: user });
+      if (url.endsWith("/pr-cost-snapshots")) return new Response(null, { status: 503 });
+      return acceptedEventResponse(init);
+    });
+    await deliverSnapshots(directory, "/project", new AbortController().signal, () => {});
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  it("keeps a stale delivery error while another event account still has a retry note", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    seedOtherAccountRetry("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    acceptEventBatches();
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  it("keeps a stale delivery error after snapshot success while an event error remains", async () => {
+    seedOtherAccountRetry("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    respond(accepted);
+    await recordReportingError(directory, "PR cost event upload unavailable");
+    await deliver();
+    expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  each([
+    "PR reporting could not capture a complete inventory; previous reports were retained",
+    "Some PR cost events are waiting for complete original evidence or a repository identity",
+  ])("keeps capture error %s after a successful event delivery", async (captureError) => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    acceptEventBatches();
+    await recordReportingError(directory, captureError);
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe(captureError);
+  });
 
   it("still delivers a snapshot queued under the legacy console platform API base", async () => {
     // Snapshots queued before the platform API moved to the region's API origin
@@ -1595,7 +1954,7 @@ describe("account-fenced reporting delivery", () => {
       globals.clearTimeout = realClearTimeout;
     }
   }, 15_000);
-  it("persists retry timing when the complete reporting pass times out during upload", async () => {
+  it("preserves retry timing when the complete reporting pass times out during upload", async () => {
     await seedLinked();
     http.mockImplementation(
       async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -1609,12 +1968,15 @@ describe("account-fenced reporting delivery", () => {
       },
     );
     await reconcileReporting(directory, "/project", new AbortController().signal, () => {});
-    const entry = Object.values((await readReportingState(directory)).entries)[0];
+    const state = await readReportingState(directory);
+    const entry = Object.values(state.entries)[0];
     const frozen = await pendingFrozenSnapshots(directory, () => {}, Date.now() + 5000);
     const timedOut = frozen.find(({ entry }) => entry.revision === "1")?.entry;
-    expect(timedOut?.attempts).toBe(1);
-    expect(timedOut?.retryAt).toBeGreaterThan(Date.now());
-    expect(entry).toMatchObject({ revision: "1", attempts: 1 });
+    expect(timedOut).toMatchObject({ attempts: 0, retryAt: 0 });
+    expect(timedOut?.lastError).toBeUndefined();
+    expect(entry).toMatchObject({ revision: "1", attempts: 0, retryAt: 0 });
+    expect(entry.lastError).toBeUndefined();
+    expect(state.error).toBeUndefined();
   }, 8000);
   it("persists before dispatch and sends the allowlisted body without user or account fields", async () => {
     http.mockImplementation(

@@ -43,6 +43,7 @@ import type { Acknowledgement } from "../../ledger/protocol.js";
 import {
   ACCOUNT_SCOPES,
   acknowledgeFrozenSnapshot,
+  clearReportingError,
   deadLetterFrozenSnapshot,
   deferFrozenSnapshot,
   type FreshReportingState,
@@ -80,8 +81,50 @@ import {
 } from "./snapshot.js";
 
 const PASS_MS = 5000;
+const EVENT_UPLOAD_UNAVAILABLE = "PR cost event upload unavailable";
+const EVENT_UPLOAD_FORBIDDEN = "PR reporting is not allowed for this API key (HTTP 403)";
+const EVENT_UPLOAD_HTTP_PREFIX = "PR cost event upload returned HTTP ";
+const DELIVERY_FAILED = "PR reporting could not deliver queued reports";
 /** Failed repository-identity lookups wait this long before retrying, inside and outside a pass. */
 const LOOKUP_RETRY_MS = 30_000;
+
+function isEventDeliveryError(error: string): boolean {
+  if (
+    error === EVENT_UPLOAD_UNAVAILABLE ||
+    error === EVENT_UPLOAD_FORBIDDEN ||
+    error === DELIVERY_FAILED
+  )
+    return true;
+  if (!error.startsWith(EVENT_UPLOAD_HTTP_PREFIX)) return false;
+  const status = error.slice(EVENT_UPLOAD_HTTP_PREFIX.length);
+  return status.length === 3 && [...status].every((digit) => digit >= "0" && digit <= "9");
+}
+
+/** A successful delivery clears only an old delivery error when every delivery path is healthy. */
+async function clearStaleDeliveryError(
+  agentDir: string,
+  cache: FreshReportingState,
+): Promise<void> {
+  if (!cache.state?.error || !isEventDeliveryError(cache.state.error)) return;
+  try {
+    const expectedVersion = reportingStateVersion(agentDir);
+    const fresh = await readReportingStateFresh(agentDir, cache);
+    cache.state = fresh.state;
+    cache.signature = fresh.signature;
+    const state = fresh.state;
+    if (!state.enabled || state.error === undefined || !isEventDeliveryError(state.error)) return;
+    const cleared = await clearReportingError(
+      agentDir,
+      state.error,
+      expectedVersion,
+      () => !outboxDeliveryStatus(agentDir).some((status) => status.retry !== undefined),
+    );
+    cache.state = cleared;
+    cache.signature = undefined;
+  } catch (error) {
+    console.error("kimchi: could not clear stale PR reporting error:", error);
+  }
+}
 
 /** Cache keys are `[<agentDir>,<repository>]` JSON pairs; this prefix matches every key of one agent
  * directory (and only that directory — the trailing comma stops "dir" matching "dir2"), so deadline
@@ -163,7 +206,7 @@ async function reportingDelivery<T>(
   assertLease: () => void,
   deadline: number,
   deliver: (signal: AbortSignal, check: () => void) => Promise<T>,
-): Promise<T> {
+): Promise<T | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
   timer.unref();
@@ -204,6 +247,9 @@ async function reportingDelivery<T>(
   } catch {}
   try {
     return await deliver(combined, check);
+  } catch (error) {
+    if (combined.aborted) return undefined;
+    throw error;
   } finally {
     controller.abort();
     poller?.stop();
@@ -478,9 +524,10 @@ export function deliverSnapshots(
         await acknowledgeFrozenSnapshot(agentDir, job, ack, assertCurrent);
         dueMarks.set(job.id, null);
         hostPorts().metric({ kind: "delivery", outcome: "success" });
+        await clearStaleDeliveryError(agentDir, queueFile);
       } catch {
         hostPorts().metric({ kind: "delivery", outcome: combined.aborted ? "canceled" : "failed" });
-        if (signal.aborted) return;
+        if (combined.aborted) return;
         try {
           assertOwnership();
         } catch {
@@ -630,7 +677,7 @@ export function deliverEvents(
     };
     let status: number | undefined;
     let retryAfterMs: number | null = null;
-    let errorMessage = "PR cost event upload unavailable";
+    let errorMessage = EVENT_UPLOAD_UNAVAILABLE;
     const readResponse = async (response: Response): Promise<Response> => {
       assertCurrent();
       status = response.status;
@@ -638,8 +685,8 @@ export function deliverEvents(
       if (!response.ok)
         errorMessage =
           response.status === 403
-            ? "PR reporting is not allowed for this API key (HTTP 403)"
-            : `PR cost event upload returned HTTP ${response.status}`;
+            ? EVENT_UPLOAD_FORBIDDEN
+            : `${EVENT_UPLOAD_HTTP_PREFIX}${response.status}`;
       const bounded = await boundedResponse(
         response,
         RESPONSE_BYTES,
@@ -682,7 +729,11 @@ export function deliverEvents(
         retry: { maxRetries: 0 },
       });
     } catch {}
-    // Cancellation, an opt-out and changed credentials end the pass; a failed verification backs off below.
+    if (combined.aborted) {
+      hostPorts().metric({ kind: "delivery", outcome: "canceled" });
+      return;
+    }
+    // Changed credentials end the pass; a failed verification backs off below.
     assertCurrent();
     const account = verified && { apiUrl, ...verified };
     if (!account || !isWorkAccount(account)) {
@@ -698,6 +749,7 @@ export function deliverEvents(
     const own = due.filter((status) => sameStoredWorkAccount(status.accountKey, account));
     if (!own.length) return;
     for (const { accountKey: accountId } of own) {
+      if (combined.aborted) return;
       check();
       for (;;) {
         let batch: OutboxBatch | undefined;
@@ -774,12 +826,13 @@ export function deliverEvents(
           )
             return;
           hostPorts().metric({ kind: "delivery", outcome: "success" });
+          await clearStaleDeliveryError(agentDir, queueFile);
         } catch {
           hostPorts().metric({
             kind: "delivery",
             outcome: combined.aborted ? "canceled" : "failed",
           });
-          if (signal.aborted) return;
+          if (combined.aborted) return;
           try {
             assertOwnership();
           } catch {
@@ -1044,8 +1097,7 @@ export async function reconcileReporting(
       delivered = await deliverSnapshots(agentDir, cwd, signal, assertLease, Date.now() + PASS_MS);
       await deliverEvents(agentDir, cwd, signal, assertLease, Date.now() + PASS_MS);
     } catch {
-      if (!signal.aborted)
-        await recordReportingError(agentDir, "PR reporting could not deliver queued reports");
+      if (!signal.aborted) await recordReportingError(agentDir, DELIVERY_FAILED);
     }
     // Stamp only a completed, quiet sweep: a failed or aborted pass leaves the next tick fully open.
     // A still-open outbox no longer blocks the stamp — its own backoff note reopens the gate when due.
