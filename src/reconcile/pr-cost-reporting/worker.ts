@@ -89,24 +89,31 @@ const DELIVERY_FAILED = "PR reporting could not deliver queued reports";
 const LOOKUP_RETRY_MS = 30_000;
 
 function isEventDeliveryError(error: string): boolean {
-  if (
-    error === EVENT_UPLOAD_UNAVAILABLE ||
-    error === EVENT_UPLOAD_FORBIDDEN ||
-    error === DELIVERY_FAILED
-  )
-    return true;
+  if (error === EVENT_UPLOAD_UNAVAILABLE || error === EVENT_UPLOAD_FORBIDDEN) return true;
   if (!error.startsWith(EVENT_UPLOAD_HTTP_PREFIX)) return false;
   const status = error.slice(EVENT_UPLOAD_HTTP_PREFIX.length);
   return status.length === 3 && [...status].every((digit) => digit >= "0" && digit <= "9");
 }
 
 /** A successful delivery clears only an old delivery error when every delivery path is healthy. */
-async function clearStaleDeliveryError(agentDir: string): Promise<void> {
+async function clearStaleDeliveryError(
+  agentDir: string,
+  cache: FreshReportingState,
+): Promise<void> {
+  if (!cache.state?.error || !isEventDeliveryError(cache.state.error)) return;
   try {
-    const state = await readReportingState(agentDir);
+    const fresh = await readReportingStateFresh(agentDir, cache);
+    cache.state = fresh.state;
+    cache.signature = fresh.signature;
+    const state = fresh.state;
     if (!state.enabled || state.error === undefined || !isEventDeliveryError(state.error)) return;
-    if (outboxDeliveryStatus(agentDir).some((status) => status.retry !== undefined)) return;
-    await clearReportingError(agentDir, state.error);
+    const cleared = await clearReportingError(
+      agentDir,
+      state.error,
+      () => !outboxDeliveryStatus(agentDir).some((status) => status.retry !== undefined),
+    );
+    cache.state = cleared;
+    cache.signature = undefined;
   } catch (error) {
     console.error("kimchi: could not clear stale PR reporting error:", error);
   }
@@ -510,7 +517,7 @@ export function deliverSnapshots(
         await acknowledgeFrozenSnapshot(agentDir, job, ack, assertCurrent);
         dueMarks.set(job.id, null);
         hostPorts().metric({ kind: "delivery", outcome: "success" });
-        await clearStaleDeliveryError(agentDir);
+        await clearStaleDeliveryError(agentDir, queueFile);
       } catch {
         hostPorts().metric({ kind: "delivery", outcome: combined.aborted ? "canceled" : "failed" });
         if (combined.aborted) return;
@@ -812,7 +819,7 @@ export function deliverEvents(
           )
             return;
           hostPorts().metric({ kind: "delivery", outcome: "success" });
-          await clearStaleDeliveryError(agentDir);
+          await clearStaleDeliveryError(agentDir, queueFile);
         } catch {
           hostPorts().metric({
             kind: "delivery",

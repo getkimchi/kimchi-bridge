@@ -448,6 +448,30 @@ async function seedRetryingEventBatch() {
   return { accountId, batch, note };
 }
 
+function seedOtherAccountRetry(batchId: string) {
+  const backend = backendFor(directory);
+  const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
+  backend.insertOutboxBatch({
+    id: batchId,
+    accountKey: otherKey,
+    body: new Uint8Array(),
+    eventIds: [],
+    createdAt: Date.now(),
+    orderKey: "",
+  });
+  backend.putNote(
+    "pr-cost-delivery",
+    otherKey,
+    JSON.stringify({
+      batchId,
+      attempts: 1,
+      retryAt: Date.now() + 60_000,
+      resume: backend.getNote("agent", "legacy-snapshot-resume"),
+      error: "other event account failed",
+    }),
+  );
+}
+
 async function seedLinked(priced = true) {
   const at = "2026-10-04T12:00:00.000Z";
   const common = {
@@ -937,7 +961,6 @@ describe("account-fenced reporting delivery", () => {
     "PR cost event upload unavailable",
     "PR cost event upload returned HTTP 503",
     "PR reporting is not allowed for this API key (HTTP 403)",
-    "PR reporting could not deliver queued reports",
   ])("clears stale delivery error %s after a successful event delivery", async (stale) => {
     await seedCoverageEvents(accountKey(content.account), 1);
     acceptEventBatches();
@@ -963,28 +986,7 @@ describe("account-fenced reporting delivery", () => {
 
   it("keeps a stale delivery error while another event account still has a retry note", async () => {
     await seedCoverageEvents(accountKey(content.account), 1);
-    const backend = backendFor(directory);
-    const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
-    const otherBatchId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    backend.insertOutboxBatch({
-      id: otherBatchId,
-      accountKey: otherKey,
-      body: new Uint8Array(),
-      eventIds: [],
-      createdAt: Date.now(),
-      orderKey: "",
-    });
-    backend.putNote(
-      "pr-cost-delivery",
-      otherKey,
-      JSON.stringify({
-        batchId: otherBatchId,
-        attempts: 1,
-        retryAt: Date.now() + 60_000,
-        resume: backend.getNote("agent", "legacy-snapshot-resume"),
-        error: "other event account failed",
-      }),
-    );
+    seedOtherAccountRetry("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
     acceptEventBatches();
     await recordReportingError(directory, "PR cost event upload unavailable");
     await deliverEvents(directory, "/project", new AbortController().signal, () => {});
@@ -992,32 +994,21 @@ describe("account-fenced reporting delivery", () => {
   });
 
   it("keeps a stale delivery error after snapshot success while an event error remains", async () => {
-    const backend = backendFor(directory);
-    const otherKey = accountKey({ ...content.account, apiUrl: "https://other.example" });
-    const otherBatchId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-    backend.insertOutboxBatch({
-      id: otherBatchId,
-      accountKey: otherKey,
-      body: new Uint8Array(),
-      eventIds: [],
-      createdAt: Date.now(),
-      orderKey: "",
-    });
-    backend.putNote(
-      "pr-cost-delivery",
-      otherKey,
-      JSON.stringify({
-        batchId: otherBatchId,
-        attempts: 1,
-        retryAt: Date.now() + 60_000,
-        resume: backend.getNote("agent", "legacy-snapshot-resume"),
-        error: "other event account failed",
-      }),
-    );
+    seedOtherAccountRetry("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
     respond(accepted);
     await recordReportingError(directory, "PR cost event upload unavailable");
     await deliver();
     expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
+  });
+
+  it("keeps the ambiguous generic delivery error after a successful event delivery", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    acceptEventBatches();
+    await recordReportingError(directory, "PR reporting could not deliver queued reports");
+    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
+    expect((await readReportingState(directory)).error).toBe(
+      "PR reporting could not deliver queued reports",
+    );
   });
 
   each([
