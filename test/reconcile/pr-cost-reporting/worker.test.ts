@@ -961,6 +961,7 @@ describe("account-fenced reporting delivery", () => {
     "PR cost event upload unavailable",
     "PR cost event upload returned HTTP 503",
     "PR reporting is not allowed for this API key (HTTP 403)",
+    "PR reporting could not deliver queued reports",
   ])("clears stale delivery error %s after a successful event delivery", async (stale) => {
     await seedCoverageEvents(accountKey(content.account), 1);
     acceptEventBatches();
@@ -999,16 +1000,6 @@ describe("account-fenced reporting delivery", () => {
     await recordReportingError(directory, "PR cost event upload unavailable");
     await deliver();
     expect((await readReportingState(directory)).error).toBe("PR cost event upload unavailable");
-  });
-
-  it("keeps the ambiguous generic delivery error after a successful event delivery", async () => {
-    await seedCoverageEvents(accountKey(content.account), 1);
-    acceptEventBatches();
-    await recordReportingError(directory, "PR reporting could not deliver queued reports");
-    await deliverEvents(directory, "/project", new AbortController().signal, () => {});
-    expect((await readReportingState(directory)).error).toBe(
-      "PR reporting could not deliver queued reports",
-    );
   });
 
   each([

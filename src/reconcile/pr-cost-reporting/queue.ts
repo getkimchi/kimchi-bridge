@@ -766,10 +766,16 @@ export function recordReportingError(
 export function clearReportingError(
   agentDir: string,
   expected: string,
+  expectedVersion: number,
   canClear: () => boolean = () => true,
 ): Promise<ReportingState> {
   return update(agentDir, (state) => {
-    if (!state.enabled || state.error !== expected) return;
+    if (
+      !state.enabled ||
+      state.error !== expected ||
+      reportingStateVersion(agentDir) !== expectedVersion
+    )
+      return;
     if (
       Object.values(state.entries).some(
         (entry) =>

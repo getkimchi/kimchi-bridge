@@ -89,7 +89,12 @@ const DELIVERY_FAILED = "PR reporting could not deliver queued reports";
 const LOOKUP_RETRY_MS = 30_000;
 
 function isEventDeliveryError(error: string): boolean {
-  if (error === EVENT_UPLOAD_UNAVAILABLE || error === EVENT_UPLOAD_FORBIDDEN) return true;
+  if (
+    error === EVENT_UPLOAD_UNAVAILABLE ||
+    error === EVENT_UPLOAD_FORBIDDEN ||
+    error === DELIVERY_FAILED
+  )
+    return true;
   if (!error.startsWith(EVENT_UPLOAD_HTTP_PREFIX)) return false;
   const status = error.slice(EVENT_UPLOAD_HTTP_PREFIX.length);
   return status.length === 3 && [...status].every((digit) => digit >= "0" && digit <= "9");
@@ -102,6 +107,7 @@ async function clearStaleDeliveryError(
 ): Promise<void> {
   if (!cache.state?.error || !isEventDeliveryError(cache.state.error)) return;
   try {
+    const expectedVersion = reportingStateVersion(agentDir);
     const fresh = await readReportingStateFresh(agentDir, cache);
     cache.state = fresh.state;
     cache.signature = fresh.signature;
@@ -110,6 +116,7 @@ async function clearStaleDeliveryError(
     const cleared = await clearReportingError(
       agentDir,
       state.error,
+      expectedVersion,
       () => !outboxDeliveryStatus(agentDir).some((status) => status.retry !== undefined),
     );
     cache.state = cleared;
