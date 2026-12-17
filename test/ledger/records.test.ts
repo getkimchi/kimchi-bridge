@@ -425,6 +425,10 @@ describe("records conformance (SQLite via Bun driver)", () => {
       closeBackends();
       rmSync(memDir, { recursive: true, force: true });
 
+      // Warm the empty ledger's schema before the measured captures: a cold first open can
+      // exceed capture's short busy budget under full-suite load and spool a record although
+      // no writer is contending.
+      expect(driver("head", dir, WORK)).toBeNull();
       for (const record of records) driver("capture", dir, JSON.stringify(record));
       const head = driver("head", dir, WORK) as ReturnType<typeof readWorkHead> | null;
       const view = driver("rows", dir, WORK);
