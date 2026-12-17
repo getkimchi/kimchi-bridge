@@ -334,16 +334,31 @@ afterEach(async () => {
   // Restores the spyOn'd globals (Date.now, Math.random, node:fs) like vi.restoreAllMocks.
   mock.restore();
   useTxClock(null);
-  // bun test keeps mock.module registrations for the rest of the run, so the file loaded
-  // next sees whatever implementations this suite last installed. buildEvents and
-  // observeEvents end on their no-op stand-ins after the final test, which would silently
-  // drop real reports and events for any later suite importing these modules; both return to
-  // full pass-through here so the registered mocks behave exactly like the real exports.
+  // bun test keeps mock.module registrations for the rest of the run. Restore every mocked
+  // implementation to its real export so later suites never inherit a test-specific override.
   buildEvents.mockImplementation((...args) => eventsReal.buildEvents(...args));
   observeEvents.mockImplementation((...args) => {
     outboxReal.observeEvents(...args);
     return undefined;
   });
+  pendingBatch.mockImplementation((...args) => outboxReal.pendingBatch(...args));
+  readOutboxStatus.mockImplementation((...args) => outboxReal.readOutboxStatus(...args));
+  outboxDeliveryStatus.mockImplementation((...args) => outboxReal.outboxDeliveryStatus(...args));
+  readWorkCostReportAsync.mockImplementation((...args) =>
+    costSyncReal.readWorkCostReportAsync(...args),
+  );
+  importWorkRecordsAsync.mockImplementation((...args) =>
+    summaryReal.importWorkRecordsAsync(...args),
+  );
+  readWorkRecords.mockImplementation((...args) => summaryReal.readWorkRecords(...args));
+  calculatePullRequestCostsAsync.mockImplementation((...args) =>
+    costsReal.calculatePullRequestCostsAsync(...args),
+  );
+  lookupRepositoryIdentity.mockImplementation((...args) =>
+    providerApiReal.lookupRepositoryIdentity(...args),
+  );
+  freezeSnapshots.mockImplementation((...args) => queueReal.freezeSnapshots(...args));
+  writeFileDurably.mockImplementation((...args) => durableReal.writeFileDurably(...args));
   setDefaultHostPorts(undefined);
   await flushWorkSummaries();
   await rm(directory, { recursive: true, force: true });
