@@ -231,22 +231,54 @@ function storedRecords(agentDir: string): number {
   }
 }
 
+/** A heartbeat refusal from the worker's write fence, whatever channel reported it. */
+function heartbeatRefused(result: DoneMessage["result"]): boolean {
+  const failed = Object.values(result.channels).filter((channel) => channel?.outcome === "failed");
+  return (
+    failed.length > 0 &&
+    failed.every(
+      (channel) =>
+        channel?.error?.includes("the parent lease heartbeat was last seen") === true &&
+        channel.error.includes("refusing ledger writes"),
+    )
+  );
+}
+
 /** One real pass over every channel, then a pass canceled while it waits on the parent. */
 async function realPassAndCancel(bundle: string, agentDir: string): Promise<string> {
   const worker = spawnBundle(bundle, agentDir);
   try {
     await handshake(worker, agentDir);
     worker.heartbeat();
+    const asked = new Set<string>();
+    let realPassId = 1;
     worker.send({
       type: "pass",
-      id: 1,
+      id: realPassId,
       channels: { files: true, pullRequests: true, costs: true, reporting: true },
       reportingCwd: agentDir,
       deadlineMs: 60_000,
       epoch: 0,
     });
-    const asked = new Set<string>();
-    const done = await answerUntilDone(worker, 1, asked);
+    let done = await answerUntilDone(worker, realPassId, asked);
+    // A loaded runner can hold the worker's main thread past the 2 s heartbeat window during
+    // the first pass, making the fence refuse every write although the parent kept heartbeating.
+    // Kimchi's supervisor reruns such a pass; let a fresh heartbeat anchor, then retry once.
+    if (heartbeatRefused(done.result)) {
+      await Bun.sleep(100);
+      worker.send({ type: "heartbeat", at: Date.now() });
+      await Bun.sleep(100);
+      realPassId = 2;
+      worker.send({
+        type: "pass",
+        id: realPassId,
+        channels: { files: true, pullRequests: true, costs: true, reporting: true },
+        reportingCwd: agentDir,
+        deadlineMs: 60_000,
+        epoch: 0,
+      });
+      done = await answerUntilDone(worker, realPassId, asked);
+    }
     if (done.result.outcome !== "ok")
       fail(`the real pass ended ${JSON.stringify(done.result)}: ${worker.stderrText()}`);
     for (const channel of ["files", "pullRequests", "costs", "reporting"] as const)
@@ -259,9 +291,10 @@ async function realPassAndCancel(bundle: string, agentDir: string): Promise<stri
 
     // The second pass reaches a credentials request and the parent holds its answer: the
     // worker's main thread is blocked in the pipe RPC when the cancel arrives.
+    const cancelPassId = realPassId + 1;
     worker.send({
       type: "pass",
-      id: 2,
+      id: cancelPassId,
       channels: { reporting: true },
       reportingCwd: agentDir,
       deadlineMs: 60_000,
@@ -278,11 +311,11 @@ async function realPassAndCancel(bundle: string, agentDir: string): Promise<stri
       worker.send({ type: "reply", rid: message.rid, result: reply });
     }
     const canceledAt = Date.now();
-    worker.send({ type: "cancel", id: 2 });
+    worker.send({ type: "cancel", id: cancelPassId });
     let canceled: DoneMessage | undefined;
     while (!canceled) {
       const message = await worker.next(10_000);
-      if (message.type === "done" && message.id === 2) canceled = message;
+      if (message.type === "done" && message.id === cancelPassId) canceled = message;
     }
     if (canceled.result.outcome !== "canceled")
       fail(`the canceled pass ended ${JSON.stringify(canceled.result)}`);

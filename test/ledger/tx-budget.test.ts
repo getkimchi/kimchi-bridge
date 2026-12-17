@@ -533,8 +533,9 @@ it("ack batches shrink under slow acknowledgements and every event is acknowledg
   observeEvents(fixed, "account", allFacts, [], () => {});
   observeEvents(adaptive, "account", allFacts, [], () => {});
 
-  // The fixed control drains under the real clock: batches stay at the fixed size of 100.
-  useTxClock(null);
+  // The fixed control drains under a fast clock: batches stay at the fixed size of 100.
+  // A real clock can cross the 50 ms target under CI load and shrink the batch there too.
+  slowClock(1);
   const fixedSizes = drain(fixed);
   expect(fixedSizes).toEqual([100, 100, 100]);
 
