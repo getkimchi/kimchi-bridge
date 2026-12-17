@@ -325,6 +325,42 @@ test("enable lists the gateway's models in OMP without disturbing other provider
   expect(loadGatewayState().previous?.omp).toBeUndefined();
 });
 
+test("enable configures OMP even when the shared Claude routing is already recorded", async () => {
+  // Regression: enable() short-circuits on an existing claudeRouting, so a host
+  // that had already run the shared Claude setup never wired OMP — every later
+  // attempt took the same branch, and OMP's picker stayed empty for good.
+  fakeOmpCli(true);
+  oauthCredential();
+  process.env.KIMCHI_BASE_URL = modelsEndpoint([
+    ...models,
+    { ...models[1], slug: "gpt-6.2-sol", display_name: "GPT 6.2 Sol", provider: "chatgpt" },
+    { ...models[1], slug: "auto", display_name: "Auto", provider: "ai-enabler" },
+  ]);
+  // The state a shared Claude setup leaves behind.
+  saveGatewayState({
+    ...loadGatewayState(),
+    enabled: true,
+    mode: "proxy",
+    claudeRouting: {
+      mode: "usage-based",
+      upstream: "https://llm.kimchi.dev",
+      localKey: "kimchi-local-key",
+      clients: { code: true, desktop: false },
+      models: [],
+    },
+  });
+  await enable(oauthSignIn, undefined, null);
+  const installed = parseYaml(
+    readFileSync(join(process.env.PI_CODING_AGENT_DIR!, "models.yml"), "utf8"),
+  );
+  expect(installed.providers["openai-codex"]).toMatchObject({
+    baseUrl: "http://127.0.0.1:8766/openai/v1",
+    api: "openai-codex-responses",
+  });
+  expect(ompRows().map((row) => row.id)).toContain("auto");
+  expect(loadGatewayState().previous?.omp).toBeDefined();
+});
+
 test("OMP without a ChatGPT account gets the ordinary models through the proxy placeholder", async () => {
   fakeOmpCli(false);
   oauthCredential();

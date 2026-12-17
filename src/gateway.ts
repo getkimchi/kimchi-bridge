@@ -2809,6 +2809,78 @@ export async function setupClaudeDesktop(
  * shared credential store when only that exists) or Kimchi's API key. The
  * proxy tags each model request so the backend can price it from its bill.
  */
+/**
+ * Configure the harnesses that carry their own picker, without touching the
+ * shared Claude routing. An enable that finds a recorded claudeRouting calls
+ * this instead of the full enable, so a client added after the shared setup
+ * still gets wired.
+ *
+ * Every harness is best-effort here: one harness's failure must not leave the
+ * others unwired, and a harness that is not installed is skipped rather than
+ * failing the enable.
+ */
+async function reconcileHarnesses(
+  state: GatewayState,
+  onMessage?: (message: string) => void,
+): Promise<void> {
+  const credential = loadCredential();
+  const port = gatewayPort(state);
+  let llmBase: string;
+  let modelHeaders: Record<string, string>;
+  if (credential) {
+    modelHeaders = gatewayHeaders(credential);
+    llmBase = endpointsForCredential(credential).llmBaseUrl;
+  } else {
+    const saved = kimchiSignIn();
+    if (!saved.token) return;
+    const base = llmBaseFor(saved.apiUrl);
+    if (!base) return;
+    modelHeaders = keyHeaders(saved);
+    llmBase = base;
+  }
+  let ompChatGPT: boolean | undefined;
+  try {
+    ompChatGPT = await ompHasChatGPTAuthorization();
+  } catch {
+    ompChatGPT = undefined;
+  }
+  // The subscription route needs a credential the gateway can serve, and each
+  // harness authenticates its own ChatGPT login.
+  let subscriptionBase = false;
+  if (credential) {
+    subscriptionBase = Boolean(credential.orgId && bearerToken(credential));
+  } else {
+    subscriptionBase = Boolean(kimchiSignIn().token);
+    if (kimchiSignIn().organizationId) {
+      const auth = await sharedKimchiAuth().catch(() => undefined);
+      subscriptionBase = auth?.auth.kind === "sso";
+    }
+  }
+  let models: GatewayModel[];
+  try {
+    models = await fetchModels(llmBase, modelHeaders);
+  } catch {
+    return;
+  }
+  const ompFeed = models.filter((model) =>
+    chatgptFeedModelUsable(model, subscriptionBase && ompChatGPT === true),
+  );
+  const ompSnapshot = await configureOmpGateway(
+    {
+      baseUrl: `http://127.0.0.1:${port}/openai/v1`,
+      models: ompFeed,
+      previous: state.enabled ? state.previous?.omp : undefined,
+      chatGPTAvailable: ompChatGPT,
+    },
+    onMessage,
+  );
+  if (ompSnapshot) {
+    // The snapshot is what disable restores, so it has to survive this enable.
+    const current = loadGatewayState();
+    saveGatewayState({ ...current, previous: { ...current.previous, omp: ompSnapshot } });
+  }
+}
+
 export async function enable(
   signIn: SignIn,
   onMessage?: (message: string) => void,
@@ -2818,6 +2890,12 @@ export async function enable(
   using _lock = lockGatewaySetup();
   const previousState = loadGatewayState();
   if (previousState.claudeRouting) {
+    // The shared Claude setup owns the routing, so the full enable would
+    // overwrite it. What an enable still has to do is configure the harnesses
+    // that carry their own picker: a host that ran the shared setup before a
+    // client existed (OMP) never wired it, and every later enable took this
+    // same branch, so the client stayed unwired for good.
+    await reconcileHarnesses(previousState, onMessage);
     const running = await startEnabledGateway(previousState);
     return { mode: "proxy", port: loadGatewayState().port, ...running };
   }
