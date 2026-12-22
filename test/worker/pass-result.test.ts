@@ -9,8 +9,8 @@ import type { PassMessage } from "../../src/worker/protocol.js";
  * (reconcile-out-of-process plan, chunk B3). B2's runReconciliationPass
  * reports an outcome for every pass channel — files, pull-requests, costs,
  * continuations, reporting — and the wire result must carry exactly that:
- * `pull-requests` is reported as `pullRequests`, the continuations outcome
- * folds into the wire's `files` result, a lost lease fails every requested
+ * `pull-requests` is reported as `pullRequests`, the continuation repair a
+ * files request runs reports as `continuations`, a lost lease fails every requested
  * channel, and no channel outcome is inferred from anything but the pass's
  * own result.
  */
@@ -42,7 +42,7 @@ function runOf(
 }
 
 describe("the pass result mapped onto the wire", () => {
-  test("every pass channel reports, with pull-requests as pullRequests and continuations in files", () => {
+  test("every pass channel reports, with pull-requests as pullRequests and continuations on its own", () => {
     const result = passResultFromRun(
       pass({ files: true, pullRequests: true, costs: true, reporting: true }),
       { aborted: false },
@@ -62,6 +62,7 @@ describe("the pass result mapped onto the wire", () => {
         files: { outcome: "ok" },
         pullRequests: { outcome: "ok" },
         costs: { outcome: "ok" },
+        continuations: { outcome: "ok" },
         reporting: { outcome: "ok" },
       },
     });
@@ -87,7 +88,7 @@ describe("the pass result mapped onto the wire", () => {
     expect("nextRepository" in without).toBe(false);
   });
 
-  test("a continuation failure fails the wire's files result, never a silent ok", () => {
+  test("a continuation failure fails its own channel and the pass, never a silent ok", () => {
     const result = passResultFromRun(
       pass({ files: true }),
       { aborted: false },
@@ -99,13 +100,29 @@ describe("the pass result mapped onto the wire", () => {
       redact,
     );
     expect(result.outcome).toBe("failed");
-    expect(result.channels.files).toEqual({
+    expect(result.channels.files).toEqual({ outcome: "ok" });
+    expect(result.channels.continuations).toEqual({
       outcome: "failed",
       error: "repair broke on [redacted]",
     });
   });
 
-  test("a continuation cancellation cancels the wire's files result alongside an ok files channel", () => {
+  test("files and continuations failing in one pass each report their own error", () => {
+    const result = passResultFromRun(
+      pass({ files: true }),
+      { aborted: false },
+      runOf({
+        files: { outcome: "failed", error: "transition scan failed" },
+        continuations: { outcome: "failed", error: "repair broke" },
+      }),
+      undefined,
+      identity,
+    );
+    expect(result.channels.files).toEqual({ outcome: "failed", error: "transition scan failed" });
+    expect(result.channels.continuations).toEqual({ outcome: "failed", error: "repair broke" });
+  });
+
+  test("a continuation cancellation cancels its own channel alongside an ok files channel", () => {
     const result = passResultFromRun(
       pass({ files: true }),
       { aborted: false },
@@ -113,7 +130,8 @@ describe("the pass result mapped onto the wire", () => {
       undefined,
       identity,
     );
-    expect(result.channels.files).toEqual({ outcome: "canceled" });
+    expect(result.channels.files).toEqual({ outcome: "ok" });
+    expect(result.channels.continuations).toEqual({ outcome: "canceled" });
     expect(result.outcome).toBe("canceled");
   });
 
@@ -225,9 +243,10 @@ describe("the pass result mapped onto the wire", () => {
       undefined,
       identity,
     );
-    // The pass never runs a requested channel's skipped half: the wire reports
-    // it as not-run, never as ok.
-    expect(result.channels.files).toEqual({ outcome: "canceled" });
+    // A skipped continuation repair under a files request reports as not-run,
+    // never as ok.
+    expect(result.channels.files).toEqual({ outcome: "ok" });
+    expect(result.channels.continuations).toEqual({ outcome: "canceled" });
     expect(result.outcome).toBe("canceled");
     const empty = passResultFromRun(
       pass({ reporting: true }),

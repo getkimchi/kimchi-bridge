@@ -90,6 +90,8 @@ export interface PassResult {
     files?: ChannelResult;
     pullRequests?: ChannelResult;
     costs?: ChannelResult;
+    /** The continuation repair a `files` request runs; present whenever `files` was requested. */
+    continuations?: ChannelResult;
     reporting?: ChannelResult;
   };
   /** Where the files channel left off; the parent sends it back on the next pass. */
@@ -315,6 +317,8 @@ function parseRecordOfStrings(value: unknown, what: string): Parsed<Record<strin
 }
 
 const CHANNEL_KEYS = ["files", "pullRequests", "costs", "reporting"] as const;
+/** A result also reports the continuation repair the files request runs. */
+const RESULT_CHANNEL_KEYS = [...CHANNEL_KEYS, "continuations"] as const;
 
 function parseChannels(value: unknown): Parsed<PassChannels> {
   const object = asObject(value, 'field "channels"');
@@ -376,10 +380,10 @@ function parsePassResult(value: unknown): Parsed<PassResult> {
   if (!outcome) return reject(`field "result.outcome" is not one of ${OUTCOMES.join("|")}`);
   const channelsObject = asObject(object.value.channels, 'field "result.channels"');
   if (!channelsObject.ok) return channelsObject;
-  const channelsShape = exactKeys(channelsObject.value, [], [...CHANNEL_KEYS]);
+  const channelsShape = exactKeys(channelsObject.value, [], [...RESULT_CHANNEL_KEYS]);
   if (!channelsShape.ok) return channelsShape;
   const channels: PassResult["channels"] = {};
-  for (const key of CHANNEL_KEYS) {
+  for (const key of RESULT_CHANNEL_KEYS) {
     if (!(key in channelsObject.value)) continue;
     const channel = parseChannelResult(channelsObject.value[key], `field "result.channels.${key}"`);
     if (!channel.ok) return channel;
