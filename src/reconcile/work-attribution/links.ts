@@ -805,6 +805,9 @@ export async function reconcileWorkContinuations(
     progress.historyReceipts = receipts;
     progress.historyCandidates = candidates;
     progress.historyMerged = history.merged;
+    // The rebuilt history is saved before the repair loop; even if the budget expires there, the
+    // next pass resumes incrementally instead of repeating the full read.
+    madeProgress = true;
   }
   progress.historySince = startedAt;
   if (parsedFingerprint) {
@@ -814,9 +817,6 @@ export async function reconcileWorkContinuations(
     progress.journalStats = undefined;
     progress.historyRecords = undefined;
   }
-  // The history state is saved before the repair loop; even if the budget expires there, the next
-  // pass resumes incrementally instead of repeating the read.
-  madeProgress = true;
   const keys = [...candidates.keys()].sort();
   const start = Math.max(0, keys.indexOf(progress.nextContinuation ?? ""));
   let wrote = false;
@@ -833,7 +833,11 @@ export async function reconcileWorkContinuations(
     const scope = readWorkScope(row.workId);
     if (!scope) continue;
     const link = continuationLink(continuation, scope, index, checkBudget, acceptedAt);
-    if (link === null) done.add(keys[position]);
+    if (link === null) {
+      // Settled without a link: the receipt leaves the pending work for good.
+      done.add(keys[position]);
+      madeProgress = true;
+    }
     if (!link) continue;
     checkBudget();
     appendWorkRecord(
