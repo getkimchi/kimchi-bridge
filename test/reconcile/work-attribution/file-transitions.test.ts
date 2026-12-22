@@ -43,6 +43,7 @@ import {
   diskState,
   ignored,
   knownTransitionRepositories,
+  prepareSharedTypeReads,
   readAttributedFileState,
   readAttributedFileStates,
   reconcileFileTransitions,
@@ -619,6 +620,54 @@ describe("manual commit reconciliation", () => {
     expect(transitionReads).toBe(1);
     // The first repository's reconcile cached the commits table for the second.
     expect(commitReads).toBe(1);
+  });
+
+  it("refreshes shared whole-type reads incrementally from their rowid watermarks", async () => {
+    baseline();
+    await edit("one", "first");
+    await flushWorkSummaries();
+    const agentDir = join(root, "agent");
+    const repository = realpathSync(join(repo, ".git"));
+    commit();
+    // A direct pass writes the native commit contribution into the ledger.
+    await reconcileRepositoryTransitions(
+      repository,
+      undefined,
+      () => {},
+      () => {},
+      {},
+    );
+    await flushWorkSummaries();
+    const shared: SharedTypeReads = {};
+    await prepareSharedTypeReads(agentDir, shared, () => {});
+    const transitions = shared.fileTransitions?.length ?? 0;
+    const commits = shared.commits?.length ?? 0;
+    expect(transitions).toBeGreaterThan(0);
+    expect(commits).toBeGreaterThan(0);
+    expect(shared.fileTransitionsThrough).toBeGreaterThan(0);
+    expect(shared.commitsThrough).toBeGreaterThan(0);
+    await edit("two", "second");
+    commit();
+    await flushWorkSummaries();
+    // Refresh the transition cache before reconciling so the new transition is visible.
+    await prepareSharedTypeReads(agentDir, shared, () => {});
+    await reconcileRepositoryTransitions(
+      repository,
+      undefined,
+      () => {},
+      () => {},
+      shared,
+    );
+    await flushWorkSummaries();
+    await prepareSharedTypeReads(agentDir, shared, () => {});
+    expect(shared.fileTransitions?.length).toBeGreaterThan(transitions);
+    expect(shared.commits?.length).toBeGreaterThan(commits);
+    // The refresh contains the full image once: locally appended commits are not duplicated.
+    // (Reconciliation decorates its shared transition rows with refTips, so compare length.)
+    const full: SharedTypeReads = {};
+    await prepareSharedTypeReads(agentDir, full, () => {});
+    expect(shared.fileTransitions?.length).toBe(full.fileTransitions?.length);
+    expect(shared.commits).toEqual(full.commits);
   });
 
   it("checks its lease before publishing a discovered contribution and retries it later", async () => {

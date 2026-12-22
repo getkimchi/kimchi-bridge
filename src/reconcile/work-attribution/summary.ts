@@ -12,6 +12,7 @@ import {
   readRecords as ledgerReadRecords,
   readRecordsAsync as ledgerReadRecordsAsync,
   readRecordsSinceAsync as ledgerReadRecordsSinceAsync,
+  readRecordsTypeAfterAsync as ledgerReadRecordsTypeAfterAsync,
   readTransitionRepositories as ledgerTransitionRepositories,
   fingerprint as recordsFingerprint,
   type WindowedRecord,
@@ -255,6 +256,27 @@ export async function readWorkRecordsForHistoryAsync(
 export function readWorkRecordsOfType(agentDir: string, type: WorkRecord["type"]): WorkRecord[] {
   hydrateQuietly(agentDir);
   return ledgerReadRecords(agentDir, { type });
+}
+
+/** One record type appended after a rowid watermark, in ledger pages that yield between reads. */
+export async function readWorkRecordsOfTypeAfterAsync(
+  agentDir: string,
+  type: WorkRecord["type"],
+  afterRowid: number,
+  checkBudget: () => void,
+  stretch: () => Promise<void> = async () => {
+    await setImmediate();
+  },
+): Promise<{ records: WorkRecord[]; through: number }> {
+  hydrateQuietly(agentDir);
+  const { records, through } = await ledgerReadRecordsTypeAfterAsync(
+    agentDir,
+    type,
+    afterRowid,
+    checkBudget,
+    stretch,
+  );
+  return { records: records.map((row) => row.record), through };
 }
 /** Stored native-capture repository discovery; legacy journals import first. */
 export function readFileTransitionRepositories(agentDir: string): string[] {

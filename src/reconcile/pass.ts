@@ -18,10 +18,12 @@ import { ledgerTxDurations, resetLedgerTxDurations } from "../ledger/records.js"
 import { type TxDurations, withLedgerWriteFence } from "../ledger/store.js";
 import type { HostPorts } from "./host.js";
 import { withHostPorts } from "./host-ports.js";
+import { ReconciliationBudgetError } from "./work-attribution/budget.js";
 import { reconcileWorkCosts } from "./work-attribution/cost-sync.js";
 import { debugWorkAttribution as debug } from "./work-attribution/diagnostics.js";
 import {
   knownTransitionRepositories,
+  prepareSharedTypeReads,
   reconcileRepositoryTransitions,
   type SharedTypeReads,
 } from "./work-attribution/file-transitions.js";
@@ -33,6 +35,19 @@ import {
 } from "./pull-request-status/pull-requests.js";
 
 const PASS_BUDGET_MS = 3000;
+/** Upper bound for the files channel's adaptive slice budget; inline passes keep PASS_BUDGET_MS. */
+export const FILES_BUDGET_MAX_MS = 120_000;
+
+/** Progress threaded across passes in worker memory: continuation repair plus the files channel's
+ * whole-type caches and interruption slice. */
+export interface PassProgress extends ContinuationProgress {
+  /** Whole-type ledger reads kept across passes by the files channel. */
+  filesReads?: SharedTypeReads;
+  /** Repository whose slice was interrupted by the budget; the next pass resumes it. */
+  filesInterrupted?: string;
+  /** Budget for that interruption chain, doubled per interrupted pass up to the caller's cap. */
+  filesBudgetMs?: number;
+}
 
 /** The channels of a pass, in run order. */
 export type ReconcileChannel = "files" | "pull-requests" | "costs" | "continuations" | "reporting";
@@ -68,7 +83,9 @@ export interface PassInput {
    * The object is mutated in place, and a fresh one is created (and returned) when omitted, so a
    * caller that threads PassRun.progress into the next pass keeps the incremental history,
    * settled journals and receipt set exactly as Kimchi's live supervisor kept them on itself. */
-  progress?: ContinuationProgress;
+  progress?: PassProgress;
+  /** Largest budget the files channel may ramp to (worker passes set it; inline passes omit it). */
+  filesBudgetMaxMs?: number;
   /** The writer epoch the lease holder granted this pass: every ledger write below runs inside a
    * pass-scoped fence that re-checks `meta.writer_epoch` in each write transaction, so a pass
    * whose lease was lost (the epoch moved) writes nothing. The fence is scoped to this pass's
@@ -106,8 +123,8 @@ export interface PassResult {
  * Maps that JSON.stringify empties, so it stays in the calling process and never crosses the
  * B3 wire; a worker sends only the PassResult half of this object. */
 export interface PassRun extends PassResult {
-  /** The continuation progress the pass built on and mutated; thread it into the next pass's input. */
-  progress: ContinuationProgress;
+  /** The progress the pass built on and mutated; thread it into the next pass's input. */
+  progress: PassProgress;
 }
 
 /**
@@ -146,9 +163,7 @@ export function runReconciliationPass(
       resetLedgerTxDurations(agentDir);
       const directory = join(agentDir, "work-attribution");
       await mkdir(directory, { recursive: true, mode: 0o700 });
-      const deadline = Date.now() + PASS_BUDGET_MS;
       host.metric({ kind: "reconciliation" });
-      const exhausted = new Error("Work attribution reconciliation time limit exceeded");
       const channels: Record<ReconcileChannel, ReconcileChannelOutcome> = {
         files: { outcome: "skipped" },
         "pull-requests": { outcome: "skipped" },
@@ -158,10 +173,6 @@ export function runReconciliationPass(
       };
       const describeError = (error: unknown): string =>
         error instanceof Error ? error.message : String(error);
-      const checkBudget = () => {
-        assertLease();
-        if (Date.now() > deadline) throw exhausted;
-      };
       /** A channel's guard: the pass's lease and that channel's cancellation, as runChannel composed them. */
       const assertChannelWith = (channelSignal: AbortSignal) => () => {
         assertLease();
@@ -185,47 +196,102 @@ export function runReconciliationPass(
           ? { outcome: "canceled" }
           : { outcome: "failed", error: describeError(error) };
       let nextRepository = input.nextRepository;
-      // Materialized once per pass: mutated in place by the continuations channel, and returned so a
-      // caller that only keeps the result still carries the incremental history across passes.
-      const progress: ContinuationProgress = input.progress ?? {};
+      // Materialized once per pass: mutated in place by the channels, and returned so a caller that
+      // only keeps the result still carries incremental progress across passes.
+      const progress: PassProgress = input.progress ?? {};
       if (input.files) {
         channels.files = { outcome: "ok" };
         try {
+          // Spool, discovery and the whole-type ledger caches are preprocessing: their cost grows
+          // with total history, not with the repository work a pass can finish. They run before
+          // the budget starts, check cancellation and the lease, and yield between ledger pages.
+          const alive = () => {
+            assertLease();
+            signal.throwIfAborted();
+          };
           // The spool first: records capture parked while the writer was busy import exactly once
           // before any channel reads them.
-          importSpool(agentDir, checkBudget);
-          // One whole-type read serves every repository of the pass, not one full table scan each.
-          const shared: SharedTypeReads = {};
-          const repositories = await knownTransitionRepositories(checkBudget);
+          importSpool(agentDir, alive);
+          const shared: SharedTypeReads = progress.filesReads ?? (progress.filesReads = {});
+          await prepareSharedTypeReads(agentDir, shared, alive);
+          const repositories = await knownTransitionRepositories(alive);
+          const budgetCap = Math.max(
+            PASS_BUDGET_MS,
+            Math.min(input.filesBudgetMaxMs ?? PASS_BUDGET_MS, FILES_BUDGET_MAX_MS),
+          );
+          const resumed =
+            progress.filesInterrupted === nextRepository && progress.filesBudgetMs !== undefined;
+          if (!resumed) {
+            progress.filesInterrupted = undefined;
+            progress.filesBudgetMs = undefined;
+          }
+          const filesBudget = Math.min(
+            resumed && progress.filesBudgetMs !== undefined
+              ? progress.filesBudgetMs
+              : PASS_BUDGET_MS,
+            budgetCap,
+          );
+          const deadline = Date.now() + filesBudget;
+          let filesProgressed = false;
+          const checkBudget = () => {
+            assertLease();
+            if (Date.now() > deadline)
+              throw new ReconciliationBudgetError(
+                "Work attribution reconciliation time limit exceeded",
+                filesProgressed,
+              );
+          };
           const start = Math.max(0, repositories.indexOf(nextRepository ?? ""));
           for (let offset = 0; offset < repositories.length; offset++) {
             checkBudget();
             const index = (start + offset) % repositories.length;
-            // Move on after a slow/broken repository; its own checkpoints preserve partial progress.
-            nextRepository = repositories[(index + 1) % repositories.length];
+            const repository = repositories[index];
+            // Keep the cursor on this repository until its attempt ends: an interrupt resumes it.
+            nextRepository = repository;
             try {
               await reconcileRepositoryTransitions(
-                repositories[index],
+                repository,
                 signal,
                 checkBudget,
                 assertLease,
                 shared,
+                () => {
+                  filesProgressed = true;
+                },
               );
+              filesProgressed = true;
             } catch (error) {
               if (leaseFailure) throw leaseFailure;
-              if (error === exhausted || signal.aborted) throw error;
-              debug("Could not reconcile repository %s: %o", repositories[index], error);
+              if (error instanceof ReconciliationBudgetError) {
+                // Double the slice only while the same repository keeps being interrupted; a
+                // different repository starts its own ramp from the base budget.
+                const base =
+                  progress.filesInterrupted === repository ? filesBudget : PASS_BUDGET_MS;
+                progress.filesInterrupted = repository;
+                progress.filesBudgetMs = Math.min(base * 2, budgetCap);
+                throw error;
+              }
+              if (signal.aborted) throw error;
+              debug("Could not reconcile repository %s: %o", repository, error);
+            }
+            nextRepository = repositories[(index + 1) % repositories.length];
+            if (progress.filesInterrupted === repository) {
+              progress.filesInterrupted = undefined;
+              progress.filesBudgetMs = undefined;
             }
           }
+          progress.filesInterrupted = undefined;
+          progress.filesBudgetMs = undefined;
         } catch (error) {
           if (leaseFailure) throw leaseFailure;
           // Kimchi's supervisor swallowed the pass budget and cancellation here and still ran the
           // later channels (reconcile-supervisor.ts:151-153): an exhausted files channel ends only
           // the files work, never the pull-request, cost, continuation or reporting work after it.
           // Cancellation stays reserved for an aborted signal; an unaborted budget stop is a
-          // failure carrying the exhaustion message, so the outcome tells a requested stop from a
-          // starving channel apart.
+          // failure carrying the exhaustion message unless it saved progress to resume from.
           if (signal.aborted) channels.files = { outcome: "canceled" };
+          else if (error instanceof ReconciliationBudgetError && error.madeProgress)
+            channels.files = { outcome: "ok" };
           else {
             channels.files = { outcome: "failed", error: describeError(error) };
             debug("Could not discover repositories: %o", error);
@@ -283,11 +349,15 @@ export function runReconciliationPass(
         } catch (error) {
           if (leaseFailure) throw leaseFailure;
           if (!signal.aborted) {
-            channels.continuations = {
-              outcome: "failed",
-              error: describeError(error),
-            };
-            debug("Could not reconcile work continuations: %o", error);
+            if (error instanceof ReconciliationBudgetError && error.madeProgress)
+              channels.continuations = { outcome: "ok" };
+            else {
+              channels.continuations = {
+                outcome: "failed",
+                error: describeError(error),
+              };
+              debug("Could not reconcile work continuations: %o", error);
+            }
           } else channels.continuations = { outcome: "canceled" };
         }
       }

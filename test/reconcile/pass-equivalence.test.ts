@@ -185,12 +185,12 @@ describe("runReconciliationPass matches the supervisor's scan()", () => {
       // The worker kept the continuation progress the pass returned (the supervisor kept its own).
       expect(pass.state.progressRetained).toBe(true);
 
-      // Rotation across passes: the first pass ran out of budget after its first repository
-      // and the second pass started exactly where the first one left off — the carried
-      // nextRepository — then rotated through the other repository.
+      // Rotation across passes: the first pass ran out of budget inside its first repository,
+      // so the second pass resumed that repository — the carried nextRepository — then rotated
+      // through the other repository.
       const [first, second] = oracle.state.repositories;
       for (const lane of [oracle, pass]) {
-        expect(lane.state.filesOrders).toEqual([[first], [second, first]]);
+        expect(lane.state.filesOrders).toEqual([[first], [first, second]]);
         const secondPassStart = lane.state.filesOrders[1][0];
         expect(lane.state.nextRepository).toBe(secondPassStart);
         // The reporting channel resolved its credential at the reporting session's own cwd, in

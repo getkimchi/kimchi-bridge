@@ -19,9 +19,13 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { HostPorts } from "../reconcile/host.js";
 import { pinAgentDir } from "../ledger/store.js";
-import { runReconciliationPass, type PassRun } from "../reconcile/pass.js";
+import {
+  FILES_BUDGET_MAX_MS,
+  runReconciliationPass,
+  type PassProgress,
+  type PassRun,
+} from "../reconcile/pass.js";
 import { setDiagnosticsRedactor } from "../reconcile/work-attribution/diagnostics.js";
-import type { ContinuationProgress } from "../reconcile/work-attribution/links.js";
 import { integrityCheckGate } from "./integrity.js";
 import { passResultFromRun, type AbortCause } from "./pass-result.js";
 import {
@@ -242,8 +246,8 @@ function main(): void {
     }
   };
 
-  /** The continuation repair state the supervisor used to hold in memory. */
-  let continuation: ContinuationProgress = {};
+  /** The pass progress (continuation repair and files caches/slice) the supervisor used to hold in memory. */
+  let continuation: PassProgress = {};
 
   /** The done message for a pass that was canceled before it ever started. */
   const canceledDone = (message: PassMessage): DoneMessage => ({
@@ -379,6 +383,7 @@ function main(): void {
               ? {}
               : { nextRepository: message.nextRepository }),
             progress: continuation,
+            filesBudgetMaxMs: FILES_BUDGET_MAX_MS,
             // The lease's fencing epoch, and the parent heartbeat behind the fence's writable
             // hook: together they stop a stale worker from committing, whether the new holder
             // bumps the epoch or is an old release that never does.

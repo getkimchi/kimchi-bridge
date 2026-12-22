@@ -829,7 +829,7 @@ it.each(["later request", "earlier request"])(
   },
 );
 
-it("abandons an over-budget source scan before writing and retries it later", async () => {
+it("completes a source scan slower than the repair budget and still links on that pass", async () => {
   acceptedContinuation();
   await flushWorkSummaries();
   let now = 0;
@@ -843,11 +843,33 @@ it("abandons an over-budget source scan before writing and retries it later", as
       setSystemTime(now);
       return read(after, through, limit, checkBudget);
     });
-  await expect(repair()).rejects.toThrow("time limit");
+  const progress: ContinuationProgress = {};
+  await repair(progress);
   slow.mockRestore();
-  expect(links()).toEqual([]);
-  await repair();
   expect(links()).toHaveLength(1);
+  expect(progress.historySince).toBeDefined();
+});
+
+it("aborts a long rebuild without preserving partial history state", async () => {
+  acceptedContinuation();
+  await flushWorkSummaries();
+  const controller = new AbortController();
+  const progress: ContinuationProgress = {};
+  let stretches = 0;
+  await expect(
+    reconcileWorkContinuations(
+      dir,
+      controller.signal,
+      () => {},
+      progress,
+      async () => {
+        if (++stretches >= 2) controller.abort();
+      },
+    ),
+  ).rejects.toThrow();
+  expect(links()).toEqual([]);
+  expect(progress.historyIndex).toBeUndefined();
+  expect(progress.historySince).toBeUndefined();
 });
 
 it("moves a slow receipt behind its sibling on the next bounded pass", async () => {
