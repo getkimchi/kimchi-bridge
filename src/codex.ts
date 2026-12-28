@@ -368,13 +368,17 @@ const REASONING_LEVELS = [
 ] as const;
 const DEFAULT_REASONING_LEVELS = ["low", "medium", "high"] as const;
 
-/** Absent feed levels fall back to the default three, empty levels offer none, and off is never offered. */
+/**
+ * Codex sends effort `none` for a model without levels, which turns its thinking off. So a model that
+ * lists no level we know gets the default three, and only a model that lists just `off` gets none.
+ */
 function reasoningLevels(model: GatewayModel): CodexModelEntry["supported_reasoning_levels"] {
   if (model.reasoning !== true) return [];
-  const levels: readonly string[] = Array.isArray(model.thinking_levels)
-    ? model.thinking_levels
-    : DEFAULT_REASONING_LEVELS;
-  return REASONING_LEVELS.filter(({ effort }) => levels.includes(effort));
+  const listed = Array.isArray(model.thinking_levels) ? model.thinking_levels : [];
+  const pick = (levels: readonly string[]) =>
+    REASONING_LEVELS.filter(({ effort }) => levels.includes(effort));
+  const known = pick(listed);
+  return known.length || listed.includes("off") ? known : pick(DEFAULT_REASONING_LEVELS);
 }
 
 export function buildCodexCatalog(
