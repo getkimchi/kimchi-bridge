@@ -781,8 +781,8 @@ test("buildCodexCatalog offers the effort levels each model supports", () => {
   const cases: Array<{ slug: string; thinkingLevels?: string[]; efforts: string[] }> = [
     {
       slug: "all",
-      thinkingLevels: ["low", "medium", "high", "xhigh", "max"],
-      efforts: ["low", "medium", "high", "xhigh", "max"],
+      thinkingLevels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
     },
     {
       slug: "unordered",
