@@ -557,6 +557,8 @@ export interface GatewayModel {
   provider?: string;
   provider_name?: string;
   reasoning?: boolean;
+  /** Effort levels the model accepts: absent when unknown, empty when it has no selectable levels. */
+  thinking_levels?: string[];
   input_modalities?: string[];
   is_serverless?: boolean;
   limits: { context_window: number; max_output_tokens: number };
