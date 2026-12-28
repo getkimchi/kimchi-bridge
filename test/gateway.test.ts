@@ -743,13 +743,13 @@ test("buildCodexCatalog maps feed providers, filters unusable rows, and deduplic
   expect(available.models.find((model) => model.slug === "plain")?.display_name).toBe("plain");
   expect(new Set(available.models.map((model) => model.slug)).size).toBe(available.models.length);
   const plainEntry = available.models.find((model) => model.slug === "plain");
-  expect(plainEntry).toMatchObject({ supports_search_tool: true, web_search_tool_type: "text" });
+  expect(plainEntry).toMatchObject({ supports_search_tool: false, web_search_tool_type: "text" });
   expect(JSON.stringify(plainEntry)).not.toContain("web_search_provider");
   expect(JSON.stringify(plainEntry)).not.toContain("use_responses_lite");
   expect(JSON.stringify(plainEntry)).not.toContain("tool_mode");
   for (const slug of ["shared", "chat-only", "gpt-6.1-sol"])
     expect(available.models.find((model) => model.slug === slug)).toMatchObject({
-      supports_search_tool: true,
+      supports_search_tool: false,
       web_search_tool_type: "text_and_image",
     });
   for (const slug of ["shared", "chat-only", "gpt-6.1-sol"]) {
@@ -957,7 +957,7 @@ test("catalog and main-model resolution mirror Kimchi's selection", () => {
     "high",
   ]);
   expect(catalog.models[1].supports_reasoning_summaries).toBe(true);
-  expect(catalog.models.every((model) => model.supports_search_tool)).toBe(true);
+  expect(catalog.models.every((model) => model.supports_search_tool === false)).toBe(true);
   expect(catalog.models.every((model) => model.web_search_tool_type === "text")).toBe(true);
   expect(resolveMainModel(models).slug).toBe("minimax-m3");
   expect(
@@ -2547,7 +2547,7 @@ test("Codex >= 0.169 runs ordinary inference without advertising search", async 
   expect(generated.models).toHaveLength(1);
   expect(generated.models[0]).toMatchObject({
     slug: model.slug,
-    supports_search_tool: true,
+    supports_search_tool: false,
     web_search_tool_type: "text",
   });
   expect(stdout + stderr).toContain("Synthetic ordinary inference answer");

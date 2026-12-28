@@ -407,7 +407,9 @@ function entryFor(model: GatewayModel, route: CodexRoute, index: number): CodexM
     supports_reasoning_summaries: model.reasoning === true,
     support_verbosity: model.reasoning === true,
     supported_reasoning_levels: model.reasoning === true ? [...REASONING_LEVELS] : [],
-    supports_search_tool: true,
+    // Tool search, not web search. The gateway rejects the tool_search_call items it leaves in the thread
+    // (their arguments are an object), which fails every later turn, so MCP tools are sent up front.
+    supports_search_tool: false,
     web_search_tool_type: subscription ? ("text_and_image" as const) : ("text" as const),
   };
 }
