@@ -771,6 +771,61 @@ test("buildCodexCatalog maps feed providers, filters unusable rows, and deduplic
   expect(buildCodexCatalog([subscription("chat-only", "chat")], false).models).toEqual([]);
 });
 
+test("buildCodexCatalog offers the effort levels each model supports", () => {
+  const reasoningModel = (slug: string, thinkingLevels?: string[]): GatewayModel => ({
+    ...models[0],
+    slug,
+    display_name: slug,
+    ...(thinkingLevels === undefined ? {} : { thinking_levels: thinkingLevels }),
+  });
+  const cases: Array<{ slug: string; thinkingLevels?: string[]; efforts: string[] }> = [
+    {
+      slug: "all",
+      thinkingLevels: ["minimal", "low", "medium", "high", "xhigh", "max"],
+      efforts: ["minimal", "low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      slug: "unordered",
+      thinkingLevels: ["max", "off", "low", "high", "low"],
+      efforts: ["low", "high", "max"],
+    },
+    { slug: "empty", thinkingLevels: [], efforts: ["low", "medium", "high"] },
+    { slug: "only-unknown", thinkingLevels: ["future-level"], efforts: ["low", "medium", "high"] },
+    { slug: "off", thinkingLevels: ["off"], efforts: [] },
+    { slug: "unknown", thinkingLevels: ["low", "future-level"], efforts: ["low"] },
+    { slug: "absent", efforts: ["low", "medium", "high"] },
+  ];
+  const catalog = buildCodexCatalog(
+    cases.map(({ slug, thinkingLevels }) => reasoningModel(slug, thinkingLevels)),
+  );
+  for (const { slug, efforts } of cases)
+    expect(
+      catalog.models
+        .find((model) => model.slug === slug)
+        ?.supported_reasoning_levels.map((level): string => level.effort),
+    ).toEqual(efforts);
+  expect(
+    catalog.models.find((model) => model.slug === "all")?.supported_reasoning_levels,
+  ).toContainEqual({ effort: "xhigh", description: "Extra high reasoning effort" });
+
+  const nonReasoning = { ...reasoningModel("non-reasoning", ["low", "high"]), reasoning: false };
+  expect(
+    buildCodexCatalog([nonReasoning]).models[0].supported_reasoning_levels.map(
+      (level) => level.effort,
+    ),
+  ).toEqual([]);
+
+  const shared = buildCodexCatalog(
+    [
+      reasoningModel("shared", ["low"]),
+      { ...reasoningModel("shared", ["max"]), provider: "chatgpt" },
+    ],
+    true,
+  );
+  expect(shared.models).toHaveLength(1);
+  expect(shared.models[0].supported_reasoning_levels.map((level) => level.effort)).toEqual(["max"]);
+});
+
 test("buildCodexCatalog sends virtual auto through the subscription route only with a ChatGPT login", () => {
   const feed = [
     { ...models[0], slug: "deepseek-v4", provider: "openai" },

@@ -345,7 +345,10 @@ interface CodexModelEntry {
   experimental_supported_tools: string[];
   supports_reasoning_summaries: boolean;
   support_verbosity: boolean;
-  supported_reasoning_levels: Array<{ effort: "low" | "medium" | "high"; description: string }>;
+  supported_reasoning_levels: Array<{
+    effort: (typeof REASONING_LEVELS)[number]["effort"];
+    description: string;
+  }>;
   supports_search_tool: boolean;
   web_search_tool_type: "text" | "text_and_image";
 }
@@ -356,10 +359,27 @@ export interface CodexCatalog {
 }
 
 const REASONING_LEVELS = [
+  { effort: "minimal", description: "Minimal reasoning effort" },
   { effort: "low", description: "Low reasoning effort" },
   { effort: "medium", description: "Medium reasoning effort" },
   { effort: "high", description: "High reasoning effort" },
+  { effort: "xhigh", description: "Extra high reasoning effort" },
+  { effort: "max", description: "Maximum reasoning effort" },
 ] as const;
+const DEFAULT_REASONING_LEVELS = ["low", "medium", "high"] as const;
+
+/**
+ * Codex sends effort `none` for a model without levels, which turns its thinking off. So a model that
+ * lists no level we know gets the default three, and only a model that lists just `off` gets none.
+ */
+function reasoningLevels(model: GatewayModel): CodexModelEntry["supported_reasoning_levels"] {
+  if (model.reasoning !== true) return [];
+  const listed = Array.isArray(model.thinking_levels) ? model.thinking_levels : [];
+  const pick = (levels: readonly string[]) =>
+    REASONING_LEVELS.filter(({ effort }) => levels.includes(effort));
+  const known = pick(listed);
+  return known.length || listed.includes("off") ? known : pick(DEFAULT_REASONING_LEVELS);
+}
 
 export function buildCodexCatalog(
   models: readonly GatewayModel[],
@@ -406,7 +426,7 @@ function entryFor(model: GatewayModel, route: CodexRoute, index: number): CodexM
     experimental_supported_tools: [],
     supports_reasoning_summaries: model.reasoning === true,
     support_verbosity: model.reasoning === true,
-    supported_reasoning_levels: model.reasoning === true ? [...REASONING_LEVELS] : [],
+    supported_reasoning_levels: reasoningLevels(model),
     supports_search_tool: true,
     web_search_tool_type: subscription ? ("text_and_image" as const) : ("text" as const),
   };
