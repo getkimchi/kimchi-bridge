@@ -1142,6 +1142,41 @@ export function readRecordsTypeAsync(
   );
 }
 
+/** Typed paged read starting after a rowid watermark. Returns the watermark the read covered so a
+ * caller caching the whole-type read can append new rows and resume from `through`; rows committed
+ * after the pinned watermark belong to the next read. */
+export async function readRecordsTypeAfterAsync(
+  agentDir: string,
+  type: WorkRecord["type"],
+  afterRowid: number,
+  checkBudget: () => void,
+  stretch: () => Promise<void> = () => setImmediate(),
+): Promise<{ records: WindowedRecord[]; through: number }> {
+  checkBudget();
+  const backend = backendFor(agentDir);
+  const through = backend.recordWatermark();
+  const records: WindowedRecord[] = [];
+  let after = Math.max(0, afterRowid);
+  while (after < through) {
+    await stretch();
+    checkBudget();
+    const page = backend.readRecordsTypePage
+      ? pageFrame(backend.readRecordsTypePage(type, after, through, 32, checkBudget), through)
+      : (() => {
+          const raw = pageFrame(backend.readRecordPage(after, through, 32, checkBudget), through);
+          return { ...raw, records: raw.records.filter((row) => row.type === type) };
+        })();
+    after = page.after;
+    for (const row of page.records) {
+      checkBudget();
+      const value = windowedRow(row);
+      if (value !== undefined) records.push(value);
+    }
+  }
+  checkBudget();
+  return { records, through };
+}
+
 /** The incremental window (imported_at >= modifiedSince), paged rowid-cursored for a caller driving
  * the UI loop; appends beyond the pinned watermark belong to the next read, as with the prefix reader. */
 export function readRecordsSinceAsync(

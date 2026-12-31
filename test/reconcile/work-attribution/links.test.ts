@@ -39,6 +39,7 @@ import {
 } from "../../../src/reconcile/work-attribution/summary.js";
 import { createWorkScopeSnapshot } from "../mocks/work-scope.js";
 import { pinAgentDir } from "../../../src/ledger/store.js";
+import { ReconciliationBudgetError } from "../../../src/reconcile/work-attribution/budget.js";
 
 /**
  * Ported from Kimchi's src/extensions/work-attribution/links.test.ts. The continuation
@@ -829,7 +830,7 @@ it.each(["later request", "earlier request"])(
   },
 );
 
-it("abandons an over-budget source scan before writing and retries it later", async () => {
+it("completes a source scan slower than the repair budget and still links on that pass", async () => {
   acceptedContinuation();
   await flushWorkSummaries();
   let now = 0;
@@ -843,11 +844,33 @@ it("abandons an over-budget source scan before writing and retries it later", as
       setSystemTime(now);
       return read(after, through, limit, checkBudget);
     });
-  await expect(repair()).rejects.toThrow("time limit");
+  const progress: ContinuationProgress = {};
+  await repair(progress);
   slow.mockRestore();
-  expect(links()).toEqual([]);
-  await repair();
   expect(links()).toHaveLength(1);
+  expect(progress.historySince).toBeDefined();
+});
+
+it("aborts a long rebuild without preserving partial history state", async () => {
+  acceptedContinuation();
+  await flushWorkSummaries();
+  const controller = new AbortController();
+  const progress: ContinuationProgress = {};
+  let stretches = 0;
+  await expect(
+    reconcileWorkContinuations(
+      dir,
+      controller.signal,
+      () => {},
+      progress,
+      async () => {
+        if (++stretches >= 2) controller.abort();
+      },
+    ),
+  ).rejects.toThrow();
+  expect(links()).toEqual([]);
+  expect(progress.historyIndex).toBeUndefined();
+  expect(progress.historySince).toBeUndefined();
 });
 
 it("moves a slow receipt behind its sibling on the next bounded pass", async () => {
@@ -877,6 +900,38 @@ it("moves a slow receipt behind its sibling on the next bounded pass", async () 
   slow.mockRestore();
   await repair(progress);
   expect(links()).toHaveLength(2);
+});
+
+it("reports no progress when an incremental pass only retries the same slow receipt", async () => {
+  acceptedContinuation();
+  await flushWorkSummaries();
+  let now = 0;
+  setSystemTime(now);
+  const read = fs.readFileSync;
+  const slow = vi.spyOn(fs, "readFileSync").mockImplementation(((...args: unknown[]) => {
+    if (String(args[0]).endsWith(".md")) {
+      now += 4000;
+      setSystemTime(now);
+    }
+    return (read as (...values: unknown[]) => string | Buffer)(...args);
+  }) as typeof fs.readFileSync);
+  const progress = {};
+  const stop = async () => {
+    const error = await repair(progress).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ReconciliationBudgetError);
+    return (error as ReconciliationBudgetError).madeProgress;
+  };
+  // The rebuild saved history the next pass resumes from.
+  expect(await stop()).toBe(true);
+  // Nothing durable changed: the same receipt timed out again.
+  expect(await stop()).toBe(false);
+  expect(links()).toHaveLength(0);
+  slow.mockRestore();
+  await repair(progress);
+  expect(links()).toHaveLength(1);
 });
 
 it("recovers a large receipt set over bounded passes without permanently skipping a receipt", async () => {

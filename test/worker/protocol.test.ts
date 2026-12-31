@@ -151,6 +151,27 @@ describe("protocol round trip", () => {
     if (parsed.ok) expect(parsed.value).toEqual(message);
   });
 
+  test("a done result reports continuations as its own channel; a pass cannot request it", () => {
+    const message: WorkerMessage = {
+      type: "done",
+      id: 10,
+      result: {
+        outcome: "failed",
+        channels: {
+          files: { outcome: "failed", error: "transition scan failed" },
+          continuations: { outcome: "failed", error: "repair broke" },
+        },
+      },
+    };
+    const parsed = parseWorkerLine(encodeWorkerMessage(message));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.value).toEqual(message);
+    const request = parseParentLine(
+      `${JSON.stringify({ ...PASS, channels: { files: true, continuations: true } })}\n`,
+    );
+    expect(request.ok).toBe(false);
+  });
+
   test("the encoder refuses to emit a message the strict parser would reject", () => {
     expect(() =>
       encodeParentMessage({ type: "pass", id: 0, channels: {}, deadlineMs: 10, epoch: 0 }),

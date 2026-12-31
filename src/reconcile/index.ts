@@ -14,9 +14,11 @@ export type {
 } from "./host.js";
 export { setDefaultHostPorts, hostPorts, withHostPorts } from "./host-ports.js";
 export {
+  FILES_BUDGET_MAX_MS,
   ReconcileLeaseLostError,
   runReconciliationPass,
   type PassInput,
+  type PassProgress,
   type PassResult,
   type PassRun,
   type ReconcileChannel,

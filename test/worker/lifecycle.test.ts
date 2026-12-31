@@ -1213,7 +1213,7 @@ test("the worker carries the pass's continuation progress into the next pass", a
   worker.send({ type: "pass", id: 17, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
   const done1 = await drain(worker, 17);
   expect(done1.result.outcome).toBe("ok");
-  expect(done1.result.channels.files?.outcome).toBe("ok");
+  expect(done1.result.channels.continuations?.outcome).toBe("ok");
   // Real damage lands after the cursor: an unparsable line, not an
   // in-progress append. A pass that rebuilds its history from scratch must
   // refuse to treat the journal as complete; the quiet fast path — which only
@@ -1222,7 +1222,7 @@ test("the worker carries the pass's continuation progress into the next pass", a
   worker.send({ type: "pass", id: 18, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
   const done2 = await drain(worker, 18);
   expect(done2.result.outcome).toBe("ok");
-  expect(done2.result.channels.files?.outcome).toBe("ok");
+  expect(done2.result.channels.continuations?.outcome).toBe("ok");
   worker.end();
   expect(await worker.exited()).toBe(0);
   // The counterfactual, on the same on-disk state: a fresh worker with no
@@ -1234,9 +1234,9 @@ test("the worker carries the pass's continuation progress into the next pass", a
   fresh.send({ type: "pass", id: 19, channels: { files: true }, deadlineMs: 30000, epoch: 0 });
   const done3 = await drain(fresh, 19);
   expect(done3.result.outcome).toBe("failed");
-  expect(done3.result.channels.files?.outcome).toBe("failed");
-  if (done3.result.channels.files?.error)
-    expect(done3.result.channels.files.error).toContain("invalid records");
+  expect(done3.result.channels.files?.outcome).toBe("ok");
+  expect(done3.result.channels.continuations?.outcome).toBe("failed");
+  expect(done3.result.channels.continuations?.error).toContain("invalid records");
   fresh.end();
   expect(await fresh.exited()).toBe(0);
 }, 20000);

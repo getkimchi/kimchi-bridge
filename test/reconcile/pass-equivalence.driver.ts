@@ -742,7 +742,9 @@ async function oracleScan(agentDir: string, owner: Supervisor, cwd: string): Pro
         for (let offset = 0; offset < repositories.length; offset++) {
           checkBudget(); // :140
           const index = (start + offset) % repositories.length; // :141
-          owner.nextRepository = repositories[(index + 1) % repositories.length]; // :143
+          // The cursor stays on the repository until its attempt ends, so an interrupted
+          // repository is resumed by the next pass.
+          owner.nextRepository = repositories[index];
           try {
             await reconcileRepositoryTransitions(
               repositories[index],
@@ -755,6 +757,7 @@ async function oracleScan(agentDir: string, owner: Supervisor, cwd: string): Pro
             if (error === exhausted || signal.aborted) throw error; // :147
             debug("Could not reconcile repository %s: %o", repositories[index], error); // :148
           }
+          owner.nextRepository = repositories[(index + 1) % repositories.length];
         }
       } catch (error) {
         if (error !== exhausted && !signal.aborted)

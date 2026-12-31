@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { isWorkId } from "../../ledger/work-id.js";
 import { fileMatchStrength } from "../../ledger/merge.js";
@@ -20,6 +21,7 @@ import { MAX_HUNK_BYTES, matchesFileHunks } from "./file-hunks.js";
 import {
   readFileTransitionRepositories,
   readWorkRecordsOfType,
+  readWorkRecordsOfTypeAfterAsync,
   SHA256_HEX,
   type WorkRecord,
 } from "./summary.js";
@@ -512,10 +514,96 @@ async function journalOwner(path: string): Promise<FileTransition | undefined> {
     await file.close();
   }
 }
-/** Whole-type ledger reads shared by one supervisor pass, so the table is parsed once, not once per repository. Rows written mid-pass wait for the next pass. */
+/** Whole-type ledger reads shared across passes by one worker, so the table is parsed once, not once per repository or per pass. Each watermark is the ledger rowid the cached rows are complete through; a refresh appends only rows above it. */
 export interface SharedTypeReads {
   fileTransitions?: WorkRecord[];
   commits?: WorkRecord[];
+  fileTransitionsThrough?: number;
+  commitsThrough?: number;
+  /** Commit contributions this process appended and also pushed into `commits`; a later refresh
+   * skips the ledger copy so it does not duplicate its own writes. */
+  writtenCommits?: Set<string>;
+}
+
+/** Fields that identify one appended commit contribution across an in-memory push and its ledger copy. */
+function commitContributionKey(row: Record<string, unknown>): string {
+  return JSON.stringify([
+    row.sha,
+    row.workId,
+    row.sessionId,
+    row.repository,
+    row.worktree,
+    row.paths,
+    row.transitionIds,
+    row.fileMatches,
+  ]);
+}
+
+/**
+ * Extends the shared whole-type caches with rows appended since their watermarks (or loads them on
+ * the first pass). Not budgeted: the caller starts the pass budget after this read, because it is a
+ * function of total history rather than of the repository work a pass can finish. It still yields
+ * between ledger pages and checks cancellation and the lease, so a long first load stays abortable.
+ */
+export async function prepareSharedTypeReads(
+  agentDir: string,
+  shared: SharedTypeReads,
+  checkAlive: () => void,
+  stretch: () => Promise<void> = () => setImmediate(),
+): Promise<void> {
+  await refreshSharedType(agentDir, "file_transition", shared, checkAlive, stretch);
+  await refreshSharedType(agentDir, "commit", shared, checkAlive, stretch);
+}
+
+async function refreshSharedType(
+  agentDir: string,
+  type: "file_transition" | "commit",
+  shared: SharedTypeReads,
+  checkAlive: () => void,
+  stretch: () => Promise<void>,
+): Promise<void> {
+  const recordsKey = type === "file_transition" ? "fileTransitions" : "commits";
+  const throughKey = type === "file_transition" ? "fileTransitionsThrough" : "commitsThrough";
+  const cached = shared[recordsKey];
+  const after = shared[throughKey];
+  if (cached !== undefined && after !== undefined) {
+    const { records, through } = await readWorkRecordsOfTypeAfterAsync(
+      agentDir,
+      type,
+      after,
+      checkAlive,
+      stretch,
+    );
+    for (const record of records) {
+      if (type === "commit" && shared.writtenCommits) {
+        const key = commitContributionKey(record as unknown as Record<string, unknown>);
+        if (shared.writtenCommits.delete(key)) {
+          const index = cached.findIndex(
+            (row) => commitContributionKey(row as unknown as Record<string, unknown>) === key,
+          );
+          if (index >= 0) {
+            // The ledger copy is authoritative (it carries version/cwd/recordedAt).
+            cached[index] = record;
+            continue;
+          }
+        }
+      }
+      cached.push(record);
+    }
+    if (through > after) shared[throughKey] = through;
+    return;
+  }
+  // A cache filled by a direct single-pass read has no watermark; reload it as one consistent image.
+  const { records, through } = await readWorkRecordsOfTypeAfterAsync(
+    agentDir,
+    type,
+    0,
+    checkAlive,
+    stretch,
+  );
+  shared[recordsKey] = records;
+  shared[throughKey] = through;
+  if (type === "commit") shared.writtenCommits = undefined;
 }
 
 export async function knownTransitionRepositories(
@@ -776,6 +864,7 @@ function appendCommitContributions(
   recordedCommits: Record<string, unknown>[],
   method: "file-chain" | "path-blob" | "file-hunks" = "file-chain",
   assertLease: () => void = () => {},
+  shared?: SharedTypeReads,
 ): void {
   const contributions = new Map<
     string,
@@ -842,7 +931,12 @@ function appendCommitContributions(
       fields,
       owner.workId,
     );
-    recordedCommits.push({ ...fields, workId: owner.workId, sessionId: owner.sessionId });
+    const pushed = { ...fields, workId: owner.workId, sessionId: owner.sessionId };
+    recordedCommits.push(pushed);
+    if (shared) {
+      shared.writtenCommits ??= new Set();
+      shared.writtenCommits.add(commitContributionKey(pushed));
+    }
   }
 }
 
@@ -908,6 +1002,8 @@ async function reconcileExactHistory(
   checkBudget: () => void,
   assertLease: () => void,
   signal?: AbortSignal,
+  onProgress: () => void = () => {},
+  shared?: SharedTypeReads,
 ): Promise<void> {
   const { journal, log, transitions } = history;
   if (!log || !transitions.length) return;
@@ -930,7 +1026,14 @@ async function reconcileExactHistory(
       checkBudget,
       signal,
     );
-    appendCommitContributions(candidate.sha, matched, recordedCommits, "file-chain", assertLease);
+    appendCommitContributions(
+      candidate.sha,
+      matched,
+      recordedCommits,
+      "file-chain",
+      assertLease,
+      shared,
+    );
     // Checkpoint only after the whole candidate was evaluated and its contributions were saved.
     assertLease();
     setNote(
@@ -939,6 +1042,7 @@ async function reconcileExactHistory(
       "progress",
       JSON.stringify({ evidence, position: candidate.position }),
     );
+    onProgress();
   }
 }
 
@@ -1168,6 +1272,8 @@ async function reconcileContentHistory(
   checkBudget: () => void,
   assertLease: () => void,
   signal?: AbortSignal,
+  onProgress: () => void = () => {},
+  shared?: SharedTypeReads,
 ): Promise<void> {
   // Missing ownership evidence must neither produce a partial match nor advance the weak-match checkpoint.
   if (
@@ -1192,10 +1298,25 @@ async function reconcileContentHistory(
       checkBudget,
       signal,
     );
-    appendCommitContributions(sha, matched.blobs, recordedCommits, "path-blob", assertLease);
-    appendCommitContributions(sha, matched.hunks, recordedCommits, "file-hunks", assertLease);
+    appendCommitContributions(
+      sha,
+      matched.blobs,
+      recordedCommits,
+      "path-blob",
+      assertLease,
+      shared,
+    );
+    appendCommitContributions(
+      sha,
+      matched.hunks,
+      recordedCommits,
+      "file-hunks",
+      assertLease,
+      shared,
+    );
     assertLease();
     setNote(getAgentDir(), progressPath, "content-checkpoint", JSON.stringify({ evidence, sha }));
+    onProgress();
   }
 }
 /** The supervisor supplies its shared deadline and lease; direct callers get one bounded pass. */
@@ -1205,6 +1326,7 @@ export async function reconcileRepositoryTransitions(
   checkBudget = reconciliationBudget(signal),
   assertLease: () => void = () => {},
   shared?: SharedTypeReads,
+  onProgress: () => void = () => {},
 ): Promise<void> {
   if (!existsSync(repository)) return;
   const journals = await readJournals(repository, checkBudget, shared);
@@ -1222,7 +1344,15 @@ export async function reconcileRepositoryTransitions(
     histories.push(await readJournalHistory(journal, signal));
   }
   for (const history of histories)
-    await reconcileExactHistory(history, recordedCommits, checkBudget, assertLease, signal);
+    await reconcileExactHistory(
+      history,
+      recordedCommits,
+      checkBudget,
+      assertLease,
+      signal,
+      onProgress,
+      shared,
+    );
   await reconcileContentHistory(
     repository,
     histories,
@@ -1230,5 +1360,7 @@ export async function reconcileRepositoryTransitions(
     checkBudget,
     assertLease,
     signal,
+    onProgress,
+    shared,
   );
 }

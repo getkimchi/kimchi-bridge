@@ -4,8 +4,8 @@
  * returns a JSON-only PassResult with an outcome for every pass channel —
  * files, pull-requests, costs, continuations, reporting — and this module maps
  * it onto the wire's channel set: `pull-requests` becomes `pullRequests`, and
- * the continuations outcome folds into the wire's `files` result, so a
- * continuation failure or cancellation is never silently reported as ok.
+ * the continuation repair the files request runs reports as its own
+ * `continuations` result, so its failure is named even when files fails too.
  *
  * Nothing here infers a channel outcome from host request traffic or any
  * other side channel: the pass's own result decides, and the worker's direct
@@ -16,18 +16,23 @@
 import type { PassRun } from "../reconcile/pass.js";
 import type { ReconcileChannel } from "../reconcile/pass.js";
 import type { TxDurations as LedgerTxDurations } from "../ledger/store.js";
-import type { PassMessage, PassResult, TxDurations } from "./protocol.js";
+import type { PassChannels, PassMessage, PassResult, TxDurations } from "./protocol.js";
 
 /** Why the pass in flight was aborted. */
 export type AbortCause = "cancel" | "deadline" | "parent-gone";
 
-/** One wire channel and the pass channels it reports: the wire's `files` covers
- *  both the files channel and the continuation repair the pass runs under it. */
-const WIRE_CHANNELS: { wire: keyof PassResult["channels"]; pass: ReconcileChannel[] }[] = [
-  { wire: "files", pass: ["files", "continuations"] },
-  { wire: "pullRequests", pass: ["pull-requests"] },
-  { wire: "costs", pass: ["costs"] },
-  { wire: "reporting", pass: ["reporting"] },
+/** One wire result channel, the pass channel it reports, and the requested channel that runs it:
+ *  a `files` request also runs the continuation repair. */
+const WIRE_CHANNELS: {
+  wire: keyof PassResult["channels"];
+  pass: ReconcileChannel;
+  requestedBy: keyof PassChannels;
+}[] = [
+  { wire: "files", pass: "files", requestedBy: "files" },
+  { wire: "pullRequests", pass: "pull-requests", requestedBy: "pullRequests" },
+  { wire: "costs", pass: "costs", requestedBy: "costs" },
+  { wire: "continuations", pass: "continuations", requestedBy: "files" },
+  { wire: "reporting", pass: "reporting", requestedBy: "reporting" },
 ];
 
 /** The pass-side state of one finished pass the wire result is built from. */
@@ -72,9 +77,8 @@ export function wireTxDurations(measured: LedgerTxDurations): TxDurations {
  * reported. The pass's own cancellation and deadline win over everything
  * (the worker knows them directly), a failure that escaped the pass fails
  * every requested channel, and otherwise each wire channel reports the
- * outcomes the pass recorded — every pass channel included, continuations
- * folded into the wire's files result. No channel outcome is inferred from
- * host request traffic.
+ * outcome the pass recorded. No channel outcome is inferred from host
+ * request traffic.
  */
 export function passResultFromRun(
   message: PassMessage,
@@ -88,14 +92,14 @@ export function passResultFromRun(
   const describeError = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);
   const channels: PassResult["channels"] = {};
-  for (const [name, requested] of Object.entries(message.channels) as [string, boolean][]) {
-    if (!requested) continue;
+  for (const { wire: name, pass, requestedBy } of WIRE_CHANNELS) {
+    if (!message.channels[requestedBy]) continue;
     if (canceled) {
-      channels[name as keyof PassResult["channels"]] = { outcome: "canceled" };
+      channels[name] = { outcome: "canceled" };
       continue;
     }
     if (aborted) {
-      channels[name as keyof PassResult["channels"]] = {
+      channels[name] = {
         outcome: "failed",
         error: "the pass exceeded its deadline",
       };
@@ -106,31 +110,26 @@ export function passResultFromRun(
     // A lost lease arrives here as ReconcileLeaseLostError, and the worker's
     // own startup failures (an unwritable agent directory) as plain errors.
     if (passError !== undefined) {
-      channels[name as keyof PassResult["channels"]] = {
+      channels[name] = {
         outcome: "failed",
         error: redact(describeError(passError)),
       };
       continue;
     }
-    const reported = WIRE_CHANNELS.find((entry) => entry.wire === name);
-    const outcomes = (reported?.pass ?? [])
-      .map((channel) => run?.channels[channel])
-      .filter((outcome) => outcome !== undefined);
-    if (outcomes.length > 0) {
-      const failed = outcomes.find((outcome) => outcome.outcome === "failed");
-      if (failed)
-        channels[name as keyof PassResult["channels"]] = {
+    const reported = run?.channels[pass];
+    if (reported !== undefined) {
+      if (reported.outcome === "failed")
+        channels[name] = {
           outcome: "failed",
-          ...(failed.error === undefined ? {} : { error: redact(failed.error) }),
+          ...(reported.error === undefined ? {} : { error: redact(reported.error) }),
         };
       // A channel the pass never ran (a skipped one) or one it stopped on
       // its own signal reports as not-run on the wire: no error, no ok.
-      else if (outcomes.some((outcome) => outcome.outcome !== "ok"))
-        channels[name as keyof PassResult["channels"]] = { outcome: "canceled" };
-      else channels[name as keyof PassResult["channels"]] = { outcome: "ok" };
+      else if (reported.outcome !== "ok") channels[name] = { outcome: "canceled" };
+      else channels[name] = { outcome: "ok" };
       continue;
     }
-    channels[name as keyof PassResult["channels"]] = {
+    channels[name] = {
       outcome: "failed",
       error: "the pass ended without reporting the channel",
     };

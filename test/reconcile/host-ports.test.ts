@@ -9,6 +9,7 @@ import { backendFor } from "../../src/ledger/records.js";
 import type { HostMetric, HostPorts } from "../../src/reconcile/host.js";
 import { hostPorts, setDefaultHostPorts, withHostPorts } from "../../src/reconcile/host-ports.js";
 import { reconcileWorkCosts } from "../../src/reconcile/work-attribution/cost-sync.js";
+import * as fileTransitions from "../../src/reconcile/work-attribution/file-transitions.js";
 import { deliverEvents } from "../../src/reconcile/pr-cost-reporting/worker.js";
 import { reportingStatePath } from "../../src/reconcile/pr-cost-reporting/queue.js";
 import {
@@ -611,11 +612,19 @@ test("an expired files budget reports failed, an aborted signal reports canceled
       cursor: { bytes: 1, digest: "d".repeat(64) },
     })}\n`,
   );
-  // The pass sets its deadline from the first clock read; every later read is past the 3 s
-  // budget, and the pass signal is never aborted, so the stop is a failure carrying the
-  // exhaustion message — while the channels after the files channel still run.
-  let reads = 0;
-  const clock = spyOn(Date, "now").mockImplementation(() => (reads++ === 0 ? 0 : 3001));
+  // Preprocessing runs before the 3 s files budget starts; the clock steps past the deadline
+  // when the first repository is reconciled, before any durable progress, and the pass signal
+  // is never aborted, so the stop is a failure carrying the exhaustion message — while the
+  // channels after the files channel still run.
+  let now = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const reconcile = fileTransitions.reconcileRepositoryTransitions;
+  const slow = spyOn(fileTransitions, "reconcileRepositoryTransitions").mockImplementation(((
+    ...args: Parameters<typeof reconcile>
+  ) => {
+    now = 3001;
+    return reconcile(...args);
+  }) as typeof reconcile);
   try {
     const fake = fakeHost(dir);
     const result = await runReconciliationPass(
@@ -630,8 +639,10 @@ test("an expired files budget reports failed, an aborted signal reports canceled
     expect(result.channels.costs).toEqual({ outcome: "ok" });
     expect(result.channels.reporting).toEqual({ outcome: "ok" });
   } finally {
+    slow.mockRestore();
     clock.mockRestore();
   }
+  now = 0;
   // A pass whose signal was aborted is what cancellation means: the same stop reports canceled.
   const aborted = new AbortController();
   aborted.abort();

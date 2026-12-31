@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { preludeStretch } from "../shared/prelude-stretch.js";
 import { encodeSpoolSessionId } from "../../ledger/records.js";
 import { isWorkId } from "../../ledger/work-id.js";
+import { ReconciliationBudgetError } from "./budget.js";
 import { appendWorkRecord, isWorkSegment, type WorkContinuation } from "../work-attribution.js";
 import {
   isWorkAccount,
@@ -629,12 +630,19 @@ export async function reconcileWorkContinuations(
   retainedMax: number = HISTORY_RETAINED_MAX_ROWS,
 ): Promise<void> {
   const startedAt = Date.now();
-  const deadline = startedAt + REPAIR_BUDGET_MS;
-  const checkBudget = () => {
+  let deadline = startedAt + REPAIR_BUDGET_MS;
+  const assertAlive = () => {
     signal.throwIfAborted();
     assertLease();
+  };
+  let madeProgress = false;
+  const checkBudget = () => {
+    assertAlive();
     if (Date.now() > deadline)
-      throw new Error("Work continuation reconciliation time limit exceeded");
+      throw new ReconciliationBudgetError(
+        "Work continuation reconciliation time limit exceeded",
+        madeProgress,
+      );
   };
   // Fingerprint before reading: an append during the read only makes the next pass read again.
   const journals = await workJournalFingerprint(agentDir, checkBudget);
@@ -768,12 +776,16 @@ export async function reconcileWorkContinuations(
     // First pass, or a rewrite invalidated the accumulated state: one full read rebuilds it.
     // mergedSince comes from THIS read's snapshot: a record captured after the read is absent from
     // merged (and from the index), so the next incremental pass indexes it instead of skipping it.
+    // The one-time rebuild is a pure function of the ledger and is unbudgeted: it yields through
+    // the pager and checks cancellation/lease, but cannot leave partial progress when cut off.
     const history = await readContinuationHistoryAsync(
       agentDir,
-      checkBudget,
+      assertAlive,
       stretch,
       startedAt - MTIME_SLACK_MS,
     );
+    // The repair loop gets its own window after a long rebuild, bounded by REPAIR_BUDGET_MS.
+    deadline = Date.now() + REPAIR_BUDGET_MS;
     index = history.index;
     receipts = new Set();
     candidates = new Map();
@@ -793,6 +805,9 @@ export async function reconcileWorkContinuations(
     progress.historyReceipts = receipts;
     progress.historyCandidates = candidates;
     progress.historyMerged = history.merged;
+    // The rebuilt history is saved before the repair loop; even if the budget expires there, the
+    // next pass resumes incrementally instead of repeating the full read.
+    madeProgress = true;
   }
   progress.historySince = startedAt;
   if (parsedFingerprint) {
@@ -818,7 +833,11 @@ export async function reconcileWorkContinuations(
     const scope = readWorkScope(row.workId);
     if (!scope) continue;
     const link = continuationLink(continuation, scope, index, checkBudget, acceptedAt);
-    if (link === null) done.add(keys[position]);
+    if (link === null) {
+      // Settled without a link: the receipt leaves the pending work for good.
+      done.add(keys[position]);
+      madeProgress = true;
+    }
     if (!link) continue;
     checkBudget();
     appendWorkRecord(
@@ -828,6 +847,7 @@ export async function reconcileWorkContinuations(
       join(agentDir, "work-attribution", `${encodeSpoolSessionId(row.sessionId)}.jsonl`),
     );
     wrote = true;
+    madeProgress = true;
     done.add(keys[position]);
     indexRecord(index, { ...link, version: 1, workId: row.workId, sessionId: row.sessionId });
   }
