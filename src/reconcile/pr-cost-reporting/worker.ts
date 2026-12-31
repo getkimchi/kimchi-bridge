@@ -199,13 +199,24 @@ function safeEndpoint(value: string): boolean {
   );
 }
 
+/**
+ * What a reporting delivery runs under. `combined` carries every abort — pass or channel, deadline,
+ * opt-out — and gates new work; `requestSignal` carries only the deadline and opt-out, so a pass
+ * or channel abort lets an already-dispatched request finish instead of cancelling it on the wire.
+ */
+interface ReportingDeliverySignals {
+  combined: AbortSignal;
+  requestSignal: AbortSignal;
+  check: () => void;
+}
+
 /** Both transports share the same cancellation, opt-out polling and lease boundary. */
 async function reportingDelivery<T>(
   agentDir: string,
   signal: AbortSignal,
   assertLease: () => void,
   deadline: number,
-  deliver: (signal: AbortSignal, check: () => void) => Promise<T>,
+  deliver: (signals: ReportingDeliverySignals) => Promise<T>,
 ): Promise<T | undefined> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(1, deadline - Date.now()));
@@ -246,7 +257,7 @@ async function reportingDelivery<T>(
     poller = startStatPoller(statePath, OPT_OUT_POLL_MS, reread);
   } catch {}
   try {
-    return await deliver(combined, check);
+    return await deliver({ combined, requestSignal: controller.signal, check });
   } catch (error) {
     if (combined.aborted) return undefined;
     throw error;
@@ -301,7 +312,8 @@ export function deliverSnapshots(
 ): Promise<
   { frozen: FrozenDueMeta[]; paused: { account: string; retryAt: number }[] } | undefined
 > {
-  return reportingDelivery(agentDir, signal, assertLease, deadline, async (combined, check) => {
+  return reportingDelivery(agentDir, signal, assertLease, deadline, async (delivery) => {
+    const { combined, check } = delivery;
     const state = await freezeSnapshots(agentDir, check);
     if (!state.enabled) return undefined;
     const frozen = await pendingFrozenSnapshots(
@@ -653,7 +665,8 @@ export function deliverEvents(
   assertLease: () => void,
   deadline = Date.now() + PASS_MS,
 ): Promise<void> {
-  return reportingDelivery(agentDir, signal, assertLease, deadline, async (combined, check) => {
+  return reportingDelivery(agentDir, signal, assertLease, deadline, async (delivery) => {
+    const { combined, requestSignal, check } = delivery;
     const backend = backendFor(agentDir);
     // Pass-scoped signature cache; details at the snapshots deliver path below the events loop.
     let queueFile: FreshReportingState = {};
@@ -690,7 +703,7 @@ export function deliverEvents(
       const bounded = await boundedResponse(
         response,
         RESPONSE_BYTES,
-        combined,
+        requestSignal,
         "PR reporting response exceeds the size limit",
       );
       assertCurrent();
@@ -704,7 +717,7 @@ export function deliverEvents(
       assertCurrent();
       if (!current.enabled) throw new Error("PR reporting is disabled");
       return readResponse(
-        await hostPorts().fetch(input, { ...init, redirect: "error", signal: combined }),
+        await hostPorts().fetch(input, { ...init, redirect: "error", signal: requestSignal }),
       );
     };
     const resume = backend.getNote("agent", "legacy-snapshot-resume");
@@ -725,7 +738,7 @@ export function deliverEvents(
         endpoint: apiUrl,
         organizationId,
         fetch: fetchBounded,
-        signal: combined,
+        signal: requestSignal,
         retry: { maxRetries: 0 },
       });
     } catch {}
@@ -788,7 +801,7 @@ export function deliverEvents(
                     method: "POST",
                     body: Buffer.from(sent.body).toString("utf8"),
                     redirect: "error",
-                    signal: combined,
+                    signal: requestSignal,
                     headers: {
                       Authorization: `Bearer ${key}`,
                       ...(organizationId ? { [GATEWAY_ORGANIZATION_HEADER]: organizationId } : {}),

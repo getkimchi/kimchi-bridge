@@ -808,14 +808,13 @@ describe("account-fenced reporting delivery", () => {
     },
   );
 
-  each(["deadline", "outer signal", "opt-out"])(
+  each(["deadline", "opt-out"])(
     "cancels an event upload stopped by %s without failure bookkeeping",
     async (interruption) => {
       const { accountId, batch, note } = await seedRetryingEventBatch();
       const before = await readReportingState(directory);
       const abort = new AbortController();
       hangUploads(async () => {
-        if (interruption === "outer signal") abort.abort();
         if (interruption === "opt-out") await setReportingEnabled(directory, false);
       });
       await expect(
@@ -836,6 +835,82 @@ describe("account-fenced reporting delivery", () => {
       expect((await readReportingState(directory)).error).toBe(before.error);
     },
   );
+
+  it("lets an in-flight event upload finish after the pass signal aborts", async () => {
+    const { accountId, batch, note } = await seedRetryingEventBatch();
+    const before = await readReportingState(directory);
+    const abort = new AbortController();
+    let started!: () => void;
+    const uploadStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let uploadSignal: AbortSignal | undefined;
+    let uploadCompleted = false;
+    http.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        if (String(input).endsWith("api-keys:verify"))
+          return Response.json({ organizationId: org, userId: user });
+        uploadSignal = init?.signal ?? undefined;
+        started();
+        await finished;
+        uploadCompleted = true;
+        return acceptedEventResponse(init);
+      },
+    );
+    const delivering = deliverEvents(directory, "/project", abort.signal, () => {});
+    await uploadStarted;
+    abort.abort();
+    expect(uploadSignal?.aborted).toBe(false);
+    finish();
+    await expect(delivering).resolves.toBeUndefined();
+    expect(uploadCompleted).toBe(true);
+    expect(eventUploads()).toHaveLength(1);
+    const backend = backendFor(directory);
+    expect(backend.getNote("pr-cost-delivery", accountId)).toBe(note);
+    expect(backend.getOutboxBatch(accountId)).toEqual(batch);
+    expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+      { kind: "delivery", outcome: "canceled" },
+    ]);
+    expect((await readReportingState(directory)).error).toBe(before.error);
+  });
+
+  it("starts no event upload when the pass signal aborts during verification", async () => {
+    await seedCoverageEvents(accountKey(content.account), 1);
+    const abort = new AbortController();
+    let started!: () => void;
+    const verifyStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let verifySignal: AbortSignal | undefined;
+    http.mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        if (!String(input).endsWith("api-keys:verify"))
+          throw new Error("an event upload started after the pass aborted");
+        verifySignal = init?.signal ?? undefined;
+        started();
+        await finished;
+        return Response.json({ organizationId: org, userId: user });
+      },
+    );
+    const delivering = deliverEvents(directory, "/project", abort.signal, () => {});
+    await verifyStarted;
+    abort.abort();
+    expect(verifySignal?.aborted).toBe(false);
+    finish();
+    await expect(delivering).resolves.toBeUndefined();
+    expect(eventUploads()).toHaveLength(0);
+    expect(recordedMetrics.filter((metric) => metric.kind === "delivery")).toEqual([
+      { kind: "delivery", outcome: "canceled" },
+    ]);
+  });
 
   it("returns cleanly when cancellation interrupts snapshot preparation", async () => {
     const before = await readReportingState(directory);
